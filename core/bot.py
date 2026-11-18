@@ -1,337 +1,188 @@
 # -*- coding: utf-8 -*-
-"""v7 自动化主流程（窗口绑定 + 状态机流水线）。
+"""v7.1 自动化流程：原子步骤组合（用法直观到像写菜谱）。
 
-与旧 v6 (douyin_bot.py，已移除) 的本质区别：
-  v6: 全屏截图 -> 屏幕百分比区域 -> 找图/OCR -> 盲目点击
-  v7: 绑定抖音 HWND -> 每步先 detect 页面状态 -> 状态匹配才执行对应动作
-      -> 任何一步状态不符走恢复链（滚回顶部/退出聊天）而不是硬试
+整个"给一个好友发消息"的流程 = 一份步骤清单，每行一个意图：
 
-所有鼠标键盘动作统一走 core.actions.WindowActions（唯一出口）。
+    seq(
+        ensure_window(),                       # 绑定抖音窗口
+        any_of(                                # 进消息列表：
+            ensure_state(MESSAGE_LIST),        #   已在列表页 -> 直接过
+            seq(ensure_state(HOME),            #   或：从首页点消息入口
+                click(anchor_key='sixin_entry')),
+        ),
+        find_friend(name),                     # 滚动查找好友并点开聊天
+        poll_until(ensure_state(CHAT_OPEN), timeout=6),   # 确认真的进聊天了
+        paste_text(INPUT_POINT, message),      # 粘贴消息
+        recover(                               # 发送（失败则 Esc 收尾）：
+            any_of(click_text('发送', roi=SEND_ROI), press_key('enter')),
+            via=press_key('esc'),
+        ),
+        optional(seq(ensure_state(CHAT_OPEN),  # 退出聊天（已在列表页则跳过）
+                     click(anchor_key='chat_exit'))),
+    )
 
-运行入口：
-  python -m core.bot --friend 王佳豪   # 单好友（真机测试推荐先跑这个）
-  python -m core.bot --now            # 全量
-  python -m core.bot --probe          # 零动作探针（只截图+识别+打印状态）
+入口：
+  python -m core.bot --friend 王佳豪    # 单好友
+  python -m core.bot --now             # 全量
+  python -m core.bot --probe           # 零动作探针
 """
 import argparse
 import logging
 import time
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
-from core.actions import WindowActions
-from core.config import config_store
-from core.ocr import RapidLocalOCR
-from core.page_state import (PageDetector, HOME, MESSAGE_LIST, CHAT_OPEN,
-                             UNKNOWN, _roi_crop, _ocr_blocks, _find_text)
-from core.pipeline import PipelineContext, PipelineEngine, PipelineNode
-from core.window_capture import WindowCapture, move_window_to_secondary_screen
+from core.page_state import HOME, MESSAGE_LIST, CHAT_OPEN
+from core.steps import (RunContext, StepOutcome, prepare, run, seq, any_of,
+                         recover, poll_until, repeat_until, optional, wait,
+                         ensure_state, anchor, find_text_in_roi, click,
+                         click_text, press_key, paste_text, scroll_at,
+                         scroll_list_top, snap, detect, StopRequested)
+from core.window_capture import move_window_to_secondary_screen
 from services.send_log import log_send
 
 logger = logging.getLogger(__name__)
 
-# 窗口相对 ROI（x, y, w, h 比例）
+# 窗口相对 ROI / 比例点（与 v7 相同的实测校准值）
 FRIEND_LIST_ROI = (0.63, 0.05, 0.35, 0.93)   # 消息页右侧会话列表
-SEND_BTN_ROI = (0.60, 0.80, 0.38, 0.18)      # 聊天窗底部发送区
-INPUT_BOX_POINT = (0.72, 0.88)               # 聊天输入区（窗口比例点）
+SEND_ROI = (0.60, 0.80, 0.38, 0.18)           # 聊天窗底部发送区
+INPUT_POINT = (0.72, 0.88)                    # 聊天输入区（窗口比例点）
 
 
-# ─── 状态断言节点（recognition = 页面检测，action = DoNothing） ───
+# ─── 窗口绑定原子（补在 steps 之上，属于业务层） ───
 
-class AssertPageNode(PipelineNode):
-    """断言当前处于某个页面状态；命中即通过（无动作）。
+def ensure_window(timeout: float = 10.0) -> Callable:
+    """绑定抖音窗口三件套（capture/detector/actions 注入 ctx）。"""
+    def _ensure(ctx: RunContext):
+        # ctx 由 run_flow 创建时已绑定窗口；这里校验窗口仍然有效
+        if not ctx.capture.is_ready():
+            return None
+        return True
+    _ensure.step_label = "ensure_window"
+    return _ensure
 
-    Maa "先识别后行动"的直接体现：状态不对，后面的节点根本不会被触发。
+
+# ─── 复合业务步骤（也是普通步骤，可再被组合） ───
+
+def enter_message_list() -> Callable:
+    """进入消息列表页：已在则直接过；在首页则点消息入口。"""
+    return any_of(
+        ensure_state(MESSAGE_LIST, "已在消息列表"),
+        seq(ensure_state(HOME, "从首页进入"),
+            click(anchor_key='sixin_entry')),
+        label="enter_message_list",
+    )
+
+
+def find_friend(name: str, max_rounds: int = 12) -> Callable:
+    """在消息列表里找到好友并点开聊天。
+
+    repeat_until 语义：每轮 = 截图 + 列表 ROI 找名字；找到即点击并返回坐标；
+    找不到 = 向下滚一屏进入下一轮；超过 max_rounds 判失败。
     """
-
-    def __init__(self, expected_state: str, detector: PageDetector,
-                 capture: WindowCapture, timeout: float = 8.0, **kw):
-        super().__init__(timeout=timeout, **kw)
-        self.expected = expected_state
-        self.detector = detector
-        self.capture = capture
-        self.name = f"Assert{expected_state.title()}"
-
-    def recognize(self, ctx: PipelineContext) -> Optional[Dict]:
-        img = self.capture.capture()
+    def _one_round(ctx: RunContext):
+        img = ctx.snapshot()   # 走缓存：同一画面多原子不重复截图
         if img is None:
             return None
-        state, anchors = self.detector.detect(img)
-        ctx.set("last_state", state)
-        if state == self.expected:
-            return {"state": state, "anchors": anchors}
-        return None
-
-
-class EnterMessageListNode(PipelineNode):
-    """从首页进入消息列表：点击顶部「消息」入口。"""
-
-    name = "EnterMessageList"
-
-    def __init__(self, detector: PageDetector, capture: WindowCapture,
-                 actions: WindowActions, **kw):
-        super().__init__(timeout=6.0, **kw)
-        self.detector = detector
-        self.capture = capture
-        self.actions = actions
-
-    def recognize(self, ctx: PipelineContext) -> Optional[Dict]:
-        img = self.capture.capture()
-        if img is None:
-            return None
-        state, anchors = self.detector.detect(img)
-        if state == HOME and anchors.get('sixin_entry'):
-            return anchors
-        # 已在消息列表（上次没退干净）也算命中，直接过
-        if state == MESSAGE_LIST:
-            return {"already_there": True}
-        return None
-
-    def action(self, ctx: PipelineContext, anchors: Dict) -> bool:
-        if anchors.get("already_there"):
-            return True
-        entry = anchors.get('sixin_entry')
-        if not entry:
-            return False
-        self.actions.click_and_wait(entry[0], entry[1], seconds=1.0)
-        return True
-
-
-class OpenFriendChatNode(PipelineNode):
-    """在消息列表里找到目标好友并打开聊天。
-
-    容错策略：识别超时由引擎处理（timeout 内轮询重找），
-    on_error 走 ScrollListTop 复位后重试。
-    """
-
-    name = "OpenFriendChat"
-
-    def __init__(self, detector: PageDetector, capture: WindowCapture,
-                 actions: WindowActions, friend_name: str, **kw):
-        super().__init__(timeout=15.0, **kw)
-        self.detector = detector
-        self.capture = capture
-        self.actions = actions
-        self.friend_name = friend_name
-
-    def recognize(self, ctx: PipelineContext) -> Optional[Dict]:
-        img = self.capture.capture()
-        if img is None:
-            return None
-        state, _anchors = self.detector.detect(img)
-        if state != MESSAGE_LIST:
-            return None
+        from core.page_state import _roi_crop, _ocr_blocks, _find_text
         W, H = img.size
-        list_img = _roi_crop(img, FRIEND_LIST_ROI)
-        blocks = _ocr_blocks(list_img, self.detector.ocr)
-        target = _find_text(blocks, self.friend_name)
-        if target:
-            win_x = int(FRIEND_LIST_ROI[0] * W + target[0])
-            win_y = int(FRIEND_LIST_ROI[1] * H + target[1])
-            return {"friend_center": (win_x, win_y)}
-        # 本轮没找到：向下滚一页再让引擎轮询重找
-        cx = int((FRIEND_LIST_ROI[0] + FRIEND_LIST_ROI[2] / 2) * W)
-        cy = int((FRIEND_LIST_ROI[1] + FRIEND_LIST_ROI[3] / 2) * H)
-        self.actions.scroll(cx, cy, -5)
-        return None
-
-    def action(self, ctx: PipelineContext, anchors: Dict) -> bool:
-        center = anchors.get("friend_center")
-        if not center:
-            return False
-        self.actions.click_and_wait(center[0], center[1], seconds=1.5)
-        return True
-
-
-class PasteMessageNode(PipelineNode):
-    """聊天窗内粘贴消息文本（输入区为窗口比例点，适配任意窗口尺寸）。"""
-
-    name = "PasteMessage"
-
-    def __init__(self, capture: WindowCapture, actions: WindowActions,
-                 message: str, **kw):
-        super().__init__(timeout=5.0, **kw)
-        self.capture = capture
-        self.actions = actions
-        self.message = message
-
-    def recognize(self, ctx: PipelineContext) -> Optional[Dict]:
-        if not self.capture.is_ready():
-            return None
-        return {"ok": True}
-
-    def action(self, ctx: PipelineContext, anchors: Dict) -> bool:
-        rect = self.capture.rect
-        if not rect:
-            return False
-        ix = int(INPUT_BOX_POINT[0] * rect[2])
-        iy = int(INPUT_BOX_POINT[1] * rect[3])
-        return self.actions.paste_text(ix, iy, self.message)
-
-
-class ClickSendNode(PipelineNode):
-    """点击发送按钮：ROI 内 OCR 找「发送」，找不到按回车兜底。"""
-
-    name = "ClickSend"
-
-    def __init__(self, detector: PageDetector, capture: WindowCapture,
-                 actions: WindowActions, **kw):
-        super().__init__(timeout=6.0, **kw)
-        self.detector = detector
-        self.capture = capture
-        self.actions = actions
-
-    def recognize(self, ctx: PipelineContext) -> Optional[Dict]:
-        img = self.capture.capture()
-        if img is None:
-            return None
-        W, H = img.size
-        btn_img = _roi_crop(img, SEND_BTN_ROI)
-        blocks = _ocr_blocks(btn_img, self.detector.ocr)
-        center = _find_text(blocks, "发送")
-        if center:
-            win_x = int(SEND_BTN_ROI[0] * W + center[0])
-            win_y = int(SEND_BTN_ROI[1] * H + center[1])
-            return {"send_center": (win_x, win_y)}
-        return None
-
-    def action(self, ctx: PipelineContext, anchors: Dict) -> bool:
-        center = anchors.get("send_center")
-        if center:
-            self.actions.click(center[0], center[1])
-            return True
-        # OCR 没找到按钮：回车兜底（抖音输入框 Enter 即发送）
-        self.actions.press('enter')
-        logger.info("未找到发送按钮，按 Enter 兜底发送")
-        return True
-
-
-class ExitChatNode(PipelineNode):
-    """退出聊天：优先点「退出会话」锚点，已在列表则视为已退出。"""
-
-    name = "ExitChat"
-
-    def __init__(self, detector: PageDetector, capture: WindowCapture,
-                 actions: WindowActions, **kw):
-        super().__init__(timeout=5.0, **kw)
-        self.detector = detector
-        self.capture = capture
-        self.actions = actions
-
-    def recognize(self, ctx: PipelineContext) -> Optional[Dict]:
-        img = self.capture.capture()
-        if img is None:
-            return None
-        state, anchors = self.detector.detect(img)
-        if state == CHAT_OPEN and anchors.get('chat_exit'):
-            return anchors
-        # 已经退出来了（聊天自动关闭）
-        if state == MESSAGE_LIST:
-            return {"already_out": True}
-        return None
-
-    def action(self, ctx: PipelineContext, anchors: Dict) -> bool:
-        if anchors.get("already_out"):
-            return True
-        exit_pt = anchors.get('chat_exit')
-        if not exit_pt:
-            return False
-        self.actions.click_and_wait(exit_pt[0], exit_pt[1], seconds=0.8)
-        return True
-
-
-class ScrollListTopNode(PipelineNode):
-    """恢复链节点：滚回列表顶部（OpenFriendChat 重试前复位用）。"""
-
-    name = "ScrollListTop"
-
-    def __init__(self, capture: WindowCapture, actions: WindowActions, **kw):
-        super().__init__(timeout=3.0, **kw)
-        self.capture = capture
-        self.actions = actions
-
-    def recognize(self, ctx: PipelineContext) -> Optional[Dict]:
-        return {"scroll_to_top": True} if ctx.get("last_state") == MESSAGE_LIST else None
-
-    def action(self, ctx: PipelineContext, anchors: Dict) -> bool:
-        rect = self.capture.rect
-        if not rect:
-            return False
+        sub = _roi_crop(img, FRIEND_LIST_ROI)
+        blocks = _ocr_blocks(sub, ctx.detector.ocr)
+        hit = _find_text(blocks, name)
+        if hit:
+            win_pt = (int(FRIEND_LIST_ROI[0] * W + hit[0]),
+                      int(FRIEND_LIST_ROI[1] * H + hit[1]))
+            ctx.actions.click(win_pt[0], win_pt[1])
+            ctx.invalidate()   # 点开聊天 -> 画面变了
+            return win_pt
+        # 本轮没找到：向下滚一屏，下一轮重找（滚动也改变画面）
+        rect = ctx.capture.rect
         cx = int((FRIEND_LIST_ROI[0] + FRIEND_LIST_ROI[2] / 2) * rect[2])
         cy = int((FRIEND_LIST_ROI[1] + FRIEND_LIST_ROI[3] / 2) * rect[3])
-        self.actions.scroll_list_top(cx, cy)
-        return True
+        ctx.actions.scroll(cx, cy, -5)
+        ctx.invalidate()
+        return None
+
+    _one_round.step_label = f"find_friend_round({name})"
+    return repeat_until(_one_round,
+                        lambda ctx, ret: bool(ret),
+                        max_rounds=max_rounds,
+                        label=f"find_friend({name})")
 
 
-# ─── 组装与运行 ───
-
-def build_pipeline(capture: WindowCapture, detector: PageDetector,
-                   friend_name: str, message: str) -> PipelineNode:
-    """组装单好友发送流水线，返回入口节点。
-
-    恢复链设计（Maa on_error 语义）：
-      找不到好友        -> 滚回顶部重试
-      粘贴/发送失败     -> 退出聊天收尾，本好友判失败
-    """
-    actions = WindowActions(capture)
-
-    assert_home = AssertPageNode(HOME, detector, capture, timeout=6.0)
-    enter_list = EnterMessageListNode(detector, capture, actions)
-    assert_list = AssertPageNode(MESSAGE_LIST, detector, capture, timeout=6.0)
-    scroll_top = ScrollListTopNode(capture, actions)
-    open_chat = OpenFriendChatNode(detector, capture, actions, friend_name)
-    assert_chat = AssertPageNode(CHAT_OPEN, detector, capture, timeout=6.0)
-    paste = PasteMessageNode(capture, actions, message)
-    send = ClickSendNode(detector, capture, actions)
-    exit_chat = ExitChatNode(detector, capture, actions)
-
-    assert_home.next = [enter_list]
-    enter_list.next = [assert_list]
-    assert_list.next = [open_chat]
-
-    open_chat.next = [assert_chat]
-    open_chat.on_error = [scroll_top]          # 找不到：滚回顶部再试
-    scroll_top.next = [open_chat]
-
-    assert_chat.next = [paste]
-    paste.next = [send]
-    # 粘贴/发送失败：退出聊天收尾（不留悬空会话影响下一个好友）
-    paste.on_error = [exit_chat]
-    send.on_error = [exit_chat]
-
-    send.next = [exit_chat]
-    exit_chat.next = []   # 正常结束
-
-    return assert_home
+def send_message(message: str) -> Callable:
+    """粘贴 + 发送（发送失败按 Esc 收尾，不留悬空会话）。"""
+    return seq(
+        paste_text(INPUT_POINT, message),
+        recover(
+            any_of(click_text("发送", roi=SEND_ROI), press_key("enter")),
+            via=press_key("esc"),
+            label="send_with_fallback",
+        ),
+        label="send_message",
+    )
 
 
-def run_friend(capture: WindowCapture, detector: PageDetector,
-               friend: Dict, message: str, stop_check=None) -> Dict:
-    """给单个好友跑一遍完整流水线，返回结果 dict。"""
+def exit_chat() -> Callable:
+    """退出聊天：点退出按钮；已在列表页（聊天自动关了）不算失败。"""
+    return optional(
+        seq(ensure_state(CHAT_OPEN, "退出前确认还在聊天页"),
+            click(anchor_key='chat_exit')),
+        label="exit_chat",
+    )
+
+
+def flow_send_to_friend(name: str, message: str) -> Callable:
+    """完整流程：进列表 -> 找好友 -> 粘贴发送 -> 退出。"""
+    return seq(
+        ensure_window(),
+        enter_message_list(),
+        find_friend(name),
+        poll_until(ensure_state(CHAT_OPEN, "点开好友后应进入聊天"), timeout=6),
+        send_message(message),
+        optional(poll_until(ensure_state(MESSAGE_LIST, "发送后回列表"), timeout=4)),
+        exit_chat(),
+        label=f"send_to({name})",
+    )
+
+
+# ─── 流程运行 ───
+
+def run_flow(flow: Callable, ctx: RunContext) -> StepOutcome:
+    """执行流程并输出步骤账本。"""
+    outcome = run(flow, ctx)
+    for entry in outcome.steps:
+        mark = "✓" if entry.get("ok") else "✗"
+        logger.info(f"  {mark} {entry.get('step')} ({entry.get('ms')}ms)")
+    if outcome.error == "stopped":
+        logger.info("⏹ 流程被用户停止")
+    elif not outcome.ok:
+        logger.error(f"流程失败: {outcome.error}")
+    return outcome
+
+
+def send_to_friend(ctx: RunContext, friend: Dict, message: str) -> Dict:
+    """单个好友的完整发送 + 留痕。"""
     name = friend.get('nickname', '?')
     start = time.time()
-    entry = build_pipeline(capture, detector, name, message)
-    engine = PipelineEngine(stop_check=stop_check)
-    ctx = engine.run(entry)
-
+    outcome = run_flow(flow_send_to_friend(name, message), ctx)
     duration_ms = int((time.time() - start) * 1000)
-    finished = ctx.get("finished_node") == "ExitChat" or ctx.get("last_state") == MESSAGE_LIST
     result = {
         "friend": name,
-        "success": bool(finished and not ctx.get("stopped")),
-        "stopped": bool(ctx.get("stopped")),
-        "nodes": list(ctx.history),
+        "success": outcome.ok,
+        "stopped": outcome.error == "stopped",
+        "steps": outcome.steps,
         "duration_ms": duration_ms,
     }
-    log_send(friend=name, success=result["success"], method="v7-pipeline",
+    log_send(friend=name, success=outcome.ok, method="v7.1-steps",
              message=message, duration_ms=duration_ms)
-    logger.info(f"{'✅' if result['success'] else '❌'} {name}: "
-                f"路径={ctx.history} ({duration_ms}ms)")
+    logger.info(f"{'✅' if outcome.ok else '❌'} {name} ({duration_ms}ms)")
     return result
 
 
 def build_message(friend: Dict) -> Optional[str]:
     """生成消息文本：激活预设；天气预设走 services.weather。"""
     from services.messages import MessageManager
+    from core.config import config_store
     from services.weather import get_weather_data
 
     mgr = MessageManager()
@@ -351,27 +202,25 @@ def build_message(friend: Dict) -> Optional[str]:
     return mgr.format_message(preset['id'], {"nickname": friend.get('nickname', '')})
 
 
-def probe(capture: WindowCapture, detector: PageDetector):
-    """零动作探针：截图 + 状态识别，验证窗口绑定/OCR 链路。"""
-    img = capture.capture()
-    if img is None:
-        print("截图失败：窗口可能已最小化")
-        return
-    state, anchors = detector.detect(img)
-    print(f"截图模式: {capture._last_mode}, 尺寸: {img.size}")
-    print(f"识别状态: {state}")
-    print(f"锚点(窗口坐标): {anchors}")
+def probe(ctx: RunContext):
+    """零动作探针：截图 + 状态识别。"""
     from core.config import project_path
-    out = project_path('last_probe.png')
-    img.save(out)
-    print(f"已保存 {out}")
+    outcome = run(detect(), ctx)
+    img_outcome = run(snap(), ctx)
+    print(f"截图模式: {ctx.capture._last_mode}, "
+          f"尺寸: {img_outcome.result.size if img_outcome.result else None}")
+    print(f"识别状态: {ctx.data.get('last_state', '—')}, detect 返回: {outcome.result}")
+    if img_outcome.result is not None:
+        out = project_path('last_probe.png')
+        img_outcome.result.save(out)
+        print(f"已保存 {out}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="v7 窗口绑定版抖音助手")
+    parser = argparse.ArgumentParser(description="v7.1 原子步骤版抖音助手")
     parser.add_argument('--friend', type=str, help='指定单个好友昵称')
     parser.add_argument('--now', action='store_true', help='处理配置里全部好友')
-    parser.add_argument('--probe', action='store_true', help='零动作探针：只截图+状态识别')
+    parser.add_argument('--probe', action='store_true', help='零动作探针')
     parser.add_argument('--to-secondary', action='store_true',
                         help='启动时把抖音窗口挪到副屏')
     args = parser.parse_args()
@@ -379,20 +228,20 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format='%(asctime)s - %(levelname)s - %(message)s')
 
-    # 绑定窗口（10 秒内找不到直接退出——不做全屏回退，那是 v6 的坑）
-    cap = WindowCapture.find_douyin(timeout=10)
-    if cap is None:
-        logging.error("❌ 未找到抖音窗口，请先打开抖音 PC 客户端（窗口可见）")
+    from core.config import config_store
+
+    try:
+        ctx = prepare()
+    except Exception as e:
+        logging.error(f"❌ {e}，请先打开抖音 PC 客户端（窗口可见）")
         return
 
     if args.to_secondary:
-        move_window_to_secondary_screen(cap.hwnd)
+        move_window_to_secondary_screen(ctx.capture.hwnd)
         time.sleep(0.5)
 
-    detector = PageDetector(RapidLocalOCR())
-
     if args.probe:
-        probe(cap, detector)
+        probe(ctx)
         return
 
     friends = config_store.get_friends()
@@ -405,7 +254,7 @@ def main():
         logging.error("❌ 好友列表为空")
         return
 
-    logging.info(f"待发送好友: {len(friends)} 人, 截图模式: {cap.capture_mode}")
+    logging.info(f"待发送好友: {len(friends)} 人, 截图模式: {ctx.capture.capture_mode}")
     logging.info("⏳ 3 秒后开始（请勿移动鼠标，甩到左上角可紧急停止）...")
     time.sleep(3)
 
@@ -415,7 +264,13 @@ def main():
         if not message:
             logging.warning(f"跳过 {friend.get('nickname')}: 消息生成为空")
             continue
-        results.append(run_friend(cap, detector, friend, message))
+        try:
+            results.append(send_to_friend(ctx, friend, message))
+        except StopRequested:
+            logging.info("⏹ 收到停止请求，结束本次任务")
+            break
+        if results and results[-1].get("stopped"):
+            break
 
     ok = sum(1 for r in results if r["success"])
     logging.info(f"🎉 完成: 成功 {ok}/{len(results)}")

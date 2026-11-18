@@ -16,6 +16,15 @@
     *   每一步先 OCR 断言当前页面（首页 / 消息列表 / 聊天中 / 未知）
     *   状态不匹配绝不动手；失败走恢复链（滚回顶部重找 / 退出聊天收尾）
     *   完整执行路径留痕（history），失败可复盘
+*   **原子步骤框架**（`core/steps.py`）——每步都是原子，自由组合
+    *   原子：`snap / detect / ensure_state / anchor / find_text_in_roi / click /
+        click_text / press_key / paste_text / scroll_at / wait ...`
+    *   组合器：`seq`（顺序）· `any_of`（择一）· `recover`（失败补救）·
+        `poll_until`（轮询等待）· `repeat_until`（滚动查找）· `optional`（可跳过）
+        ——组合器可无限嵌套，复合步骤在外层与原子无差别
+    *   内建：截图/识别缓存（同一画面不重复 OCR）、动作后自动失效、
+        停止信号贯穿、步数保险丝、步骤账本
+    *   流程即代码：`core/bot.py` 里"给好友发消息"就是一份可读的步骤清单
 *   **桌面 GUI**（DearPyGui）：仪表盘 / 好友 / 消息预设 / 设置 / 监控 / 发送记录
     *   Mini 悬浮窗：任务运行时主窗隐藏，副屏小窗看进度、一键停止
 *   **消息预设库**：天气模板 / 早安 / 晚安 / 自定义文本，一键激活
@@ -33,9 +42,9 @@ douyin_auto_sender/
 │   ├── ocr.py              #   RapidOCR 封装 + 百度OCR + 归一化匹配
 │   ├── window_capture.py   #   HWND 绑定 + 三模式截图 + 副屏安置
 │   ├── page_state.py       #   页面状态检测（先断言后行动）
-│   ├── pipeline.py         #   Maa 风格引擎（识别/动作/next/on_error）
+│   ├── steps.py            #   原子步骤工具箱 + 组合器（seq/any_of/recover...）
 │   ├── actions.py          #   鼠标键盘动作唯一出口（窗口坐标）
-│   └── bot.py              #   节点组装 + CLI（python -m core.bot）
+│   └── bot.py              #   流程组合 + CLI（python -m core.bot）
 ├── services/               # 外围服务
 │   ├── weather.py          #   和风天气
 │   ├── messages.py         #   消息预设库
