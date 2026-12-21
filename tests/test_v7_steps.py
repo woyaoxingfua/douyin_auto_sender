@@ -53,11 +53,17 @@ class FakeCapture:
 
 
 class FakeDetector:
-    """按脚本推进页面状态；脚本耗尽后保持最后一项。"""
+    """按脚本推进页面状态；脚本耗尽后保持最后一项。
 
-    def __init__(self, states):
+    on_click: 可选回调。真实世界里点击会改变页面（点「消息」展开面板），
+    假检测器得靠它才能在点击后推进到下一个状态 —— 否则
+    "点完必须验证状态"的逻辑永远通不过。
+    """
+
+    def __init__(self, states, on_click=None):
         self._states = list(states)
         self.ocr = FakeOcr({})
+        self.on_click = on_click
 
     def detect(self, img):
         if len(self._states) > 1:
@@ -102,6 +108,9 @@ class FakeActions:
     def click(self, x, y, pause=0.0):
         sx, sy = self.cap.to_screen(x, y)
         self.clicks.append((sx, sy))
+        cb = getattr(self, 'on_click', None)
+        if cb:
+            cb()
         return True
 
     def press(self, key):
@@ -134,6 +143,28 @@ def make_ctx(img, states, ocr_scripts=None, stop=None):
     det.ocr = FakeOcr(ocr_scripts or [])
     act = FakeActions(cap)
     ctx = RunContext(cap, det, act, stop_check=stop or (lambda: False))
+    return ctx
+
+
+def make_ctx_with_click_states(img, states, ocr_scripts=None):
+    """点击后推进到下一个状态的上下文。
+
+    states 的第一项是初始状态，之后每点一次屏幕就推进一项 ——
+    模拟"点消息入口 -> 面板展开 -> 状态变列表页"。
+    """
+    cap = FakeCapture(img)
+    det = FakeDetector([states[0]])
+    det.ocr = FakeOcr(ocr_scripts or [])
+    act = FakeActions(cap)
+    nxt = {'i': 1}
+
+    def on_click():
+        i = nxt['i']
+        nxt['i'] += 1
+        if i < len(states):
+            det._states = [states[i]]
+    act.on_click = on_click
+    ctx = RunContext(cap, det, act, stop_check=lambda: False)
     return ctx
 
 
@@ -410,20 +441,18 @@ def test_full_flow_end_to_end():
     """完整发送流程端到端：状态推进 + OCR 脚本 + 动作记录逐点断言。
 
     OCR 脚本顺序对应原子调用序列：
-      1 面板是否已开(好友可见)  2 会话列表命中好友  3 粘贴后输入区校验
-      4 发送按钮                5 发送后输入框清空    6 关闭按钮
+      1 会话列表命中好友  2 粘贴后输入区校验
+      3 发送按钮          4 发送后输入框清空
     """
     ocr_scripts = [
-        [{"words": "王佳豪", "center": (300, 250)}],   # 面板已开（好友可见）
         [{"words": "王佳豪", "center": (300, 250)}],   # 会话列表命中好友
         [{"words": "早上好", "center": (100, 30)}],    # 粘贴后输入区校验
         [{"words": "发送", "center": (150, 60)}],      # 发送按钮
         [{"words": "发送消息", "center": (150, 60)}],  # 发送后输入框已清空
-        [{"words": "×", "center": (600, 60)}],         # 私信面板关闭按钮
     ]
     states = [
         (MESSAGE_LIST, {"search_box": (900, 120)}),
-        (CHAT_OPEN, {"chat_exit": (1500, 90)}),
+        (CHAT_OPEN, {"chat_input": (1500, 900)}),
     ]
     ctx = make_ctx(BLANK, states, ocr_scripts=ocr_scripts)
     out = run(flow_send_to_friend("王佳豪", "早上好！"), ctx)
@@ -443,35 +472,135 @@ def test_full_flow_end_to_end():
     assert ctx.data.get('sent_verified') is True
 
 
-# ─── 真实截图回归（7-28 全屏图） ───
+# ─── 进列表：必须验证状态（12-21 真机 bug 回归） ───
 
-@pytest.mark.skipif(not os.path.exists(FULLSCREEN),
-                    reason="缺少 7-28 真实截图 last_screen.png")
-def test_real_screenshot_detects_message_list():
-    """7-28 全屏截图（裁出窗口区）应识别为 MESSAGE_LIST。
+def test_enter_message_list_clicks_entry_only_when_not_list():
+    """面板关闭态：必须点顶栏「消息」入口，并**验证**进入了列表。
 
-    这张截图是抖音的**消息列表页**（有独立的「搜索」文本 +「消息(99+)」
-    标题 +「舌vlog/体育/旅行…」分组标签）。旧断言写成 HOME 是因为当时
-    的 ROI 裁剪太宽，OCR 把「消息(99+)」读成 '+66' 认不出来 —— 现在
-    校准过的 ROI 能读全，判定也随之变准。
+    旧实现是盲点（点完就往下走），点空了也照样往下找好友 ——
+    表现就是"一直在胡乱翻动"。
+    """
+    from core.bot import flow_enter_message_list
+    ctx = make_ctx_with_click_states(
+        BLANK, [(HOME, {}), (MESSAGE_LIST, {})], ocr_scripts=[])
+    out = run(flow_enter_message_list(), ctx)
+    assert out.ok, f"进列表失败: {out.error}"
+    # 点了顶栏消息入口（0.797,0.053）
+    assert (100 + int(0.797 * 1730), 50 + int(0.053 * 997)) in ctx.actions.clicks
+
+
+def test_enter_message_list_skips_click_when_already_in_list():
+    """已经在列表页时，不该再点「消息」入口（那是 toggle，会把面板关掉）。"""
+    from core.bot import flow_enter_message_list
+    ctx = make_ctx(BLANK, [(MESSAGE_LIST, {})], ocr_scripts=[])
+    out = run(flow_enter_message_list(), ctx)
+    assert out.ok, f"进列表失败: {out.error}"
+    assert ctx.actions.clicks == [], "已在列表页就不该再点入口"
+
+
+def test_enter_message_list_from_chat_uses_back_arrow():
+    """会话态：点面板返回箭头 ‹ 退回列表（ESC 对会话态无效）。"""
+    from core.bot import flow_enter_message_list
+    ctx = make_ctx(BLANK, [(CHAT_OPEN, {})], ocr_scripts=[])
+    out = run(flow_enter_message_list(), ctx)
+    assert out.ok, f"进列表失败: {out.error}"
+    back_x = 100 + int(0.759 * 1730)
+    back_y = 50 + int(0.105 * 997)
+    assert (back_x, back_y) in ctx.actions.clicks
+    # 不该按 ESC —— 实测会话态按 ESC 根本关不掉面板
+    assert "esc" not in ctx.actions.presses
+
+
+def test_close_conversation_from_chat_uses_back_arrow():
+    """关会话用返回箭头，不是 ESC。"""
+    from core.bot import flow_close_conversation
+    ctx = make_ctx(BLANK, [(CHAT_OPEN, {})], ocr_scripts=[])
+    out = run(flow_close_conversation(), ctx)
+    assert out.ok, f"关会话失败: {out.error}"
+    back_x = 100 + int(0.759 * 1730)
+    back_y = 50 + int(0.105 * 997)
+    assert (back_x, back_y) in ctx.actions.clicks
+    assert "esc" not in ctx.actions.presses
+
+
+def test_friend_list_roi_is_narrow_panel_only():
+    """会话列表 ROI 必须只覆盖右侧面板，不能覆盖主内容区。
+
+    开太宽的话，个人主页上的好友昵称也会被扫进来 —— 判成"列表已开"
+    就跳过了点消息入口，然后在主页上到处乱滚。
+    """
+    assert FRIEND_LIST_ROI[0] >= 0.70, "会话列表 ROI 不该覆盖主内容区"
+    assert FRIEND_LIST_ROI[0] + FRIEND_LIST_ROI[2] <= 1.01, "不该超出窗口右缘"
+
+
+# ─── 真实截图回归（12-21 真机三态基准） ───
+
+FIXTURES = os.path.join(PROJECT_ROOT, "tests", "fixtures")
+
+
+@pytest.mark.parametrize("fname,expected", [
+    ("state_home.png", HOME),
+    ("state_list.png", MESSAGE_LIST),
+    ("state_chat.png", CHAT_OPEN),
+])
+def test_real_screenshots_detect_three_states(fname, expected):
+    """真机三态基准图必须各自判定为正确状态。
+
+    这三张是 2026-12-21 在真实抖音客户端上截的窗口图，对应右侧私信
+    面板的三种层级。旧版只有一张 7-28 的图，而且那张其实是**首页**
+    （面板根本没展开）—— 注释里写成"消息列表页"是错的。
+
+    状态判定一旦退化（ROI 开太宽 / 裁剪宽度不对导致「消息」读不出来），
+    流程就会在错误的页面上找好友，表现为"一直在胡乱翻动"。
     """
     from core.ocr import RapidLocalOCR
     from core.page_state import PageDetector
 
-    img = Image.open(FULLSCREEN).crop((WIN_RECT[0], WIN_RECT[1],
-                                       WIN_RECT[0] + WIN_RECT[2],
-                                       WIN_RECT[1] + WIN_RECT[3]))
+    path = os.path.join(FIXTURES, fname)
+    if not os.path.exists(path):
+        pytest.skip(f"缺少基准图 {fname}")
+
+    img = Image.open(path)
     cap = FakeCapture(img)
     det = PageDetector(RapidLocalOCR())
     ctx = RunContext(cap, det, FakeActions(cap))
 
-    out = run(ensure_state(MESSAGE_LIST), ctx)
-    assert out.ok, "7-28 截图应判定为 MESSAGE_LIST"
-    _state, anchors = out.result
-    assert anchors.get("search_box") is not None
+    state, anchors = det.detect(img)
+    assert state == expected, (
+        f"{fname} 应判定为 {expected}，实际 {state}（anchors={anchors}）")
 
-    out2 = run(anchor("sixin_entry"), ctx)
-    ex, ey = out2.result
-    # 锚点应在窗口右上部（不聚原点 = ROI 偏移没丢）
-    assert ex > 1730 * 0.5
-    assert 0 <= ey < 997 * 0.2
+
+def test_real_list_screenshot_has_search_anchor():
+    """列表态必须给出搜索框锚点（且坐标在右侧面板内，不是聚原点）。"""
+    from core.ocr import RapidLocalOCR
+    from core.page_state import PageDetector
+
+    path = os.path.join(FIXTURES, "state_list.png")
+    if not os.path.exists(path):
+        pytest.skip("缺少基准图 state_list.png")
+
+    img = Image.open(path)
+    det = PageDetector(RapidLocalOCR())
+    state, anchors = det.detect(img)
+    assert state == MESSAGE_LIST
+    sx, sy = anchors["search_box"]
+    assert sx > img.size[0] * 0.70, "搜索框锚点应在右侧面板内"
+    assert 0 < sy < img.size[1] * 0.35, "搜索框应在面板上部"
+
+
+def test_real_chat_screenshot_has_input_anchor():
+    """会话态必须给出输入框锚点（在面板底部）。"""
+    from core.ocr import RapidLocalOCR
+    from core.page_state import PageDetector
+
+    path = os.path.join(FIXTURES, "state_chat.png")
+    if not os.path.exists(path):
+        pytest.skip("缺少基准图 state_chat.png")
+
+    img = Image.open(path)
+    det = PageDetector(RapidLocalOCR())
+    state, anchors = det.detect(img)
+    assert state == CHAT_OPEN
+    ix, iy = anchors["chat_input"]
+    assert ix > img.size[0] * 0.70, "输入框锚点应在右侧面板内"
+    assert iy > img.size[1] * 0.80, "输入框应在面板底部"

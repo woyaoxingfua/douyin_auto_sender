@@ -4,11 +4,17 @@
 核心思想：**先断言状态，再决定动作**（老项目最大毛病是"无法确认当前
 打开的是不是消息页"——盲目 hover 私信入口，人在小窗里找全屏的按钮）。
 
-状态定义（基于 2026-07-28 真实截图的 OCR 验证结果）：
-  HOME          抖音首页：顶部导航有「消息」入口
-  MESSAGE_LIST  消息列表页：有「搜索」框 + 会话列表（含 99+ 等）
-  CHAT_OPEN     某个聊天会话已打开：有「退出会话」按钮
+状态定义（2026-12-21 真机实测校准）：
+
+  HOME          面板关闭态：右侧面板没展开，只有顶栏导航
+  MESSAGE_LIST  会话列表态：右侧展开「消息 (99+)」面板，含搜索框和会话条目
+  CHAT_OPEN     会话打开态：右侧展开单个聊天，底部有「发送消息」输入框
   UNKNOWN       无法判定（弹窗遮罩/加载中/别的页面）
+
+抖音 PC 客户端的右侧面板有**两级**：先展开「消息」列表，再点某个会话
+展开聊天。两者要靠互不重叠的特征区分（见 PageDetector 的判据注释）：
+  - 只有聊天态有底部「发送消息」输入框
+  - 只有列表态有面板标题「消息 (99+)」和搜索框
 
 全部检测跑在【窗口相对坐标】的截图上（WindowCapture.capture() 的返回），
 ROI 也是窗口相对比例 —— 换屏幕、改窗口大小都不受影响。
@@ -24,15 +30,38 @@ MESSAGE_LIST = "MESSAGE_LIST"
 CHAT_OPEN = "CHAT_OPEN"
 UNKNOWN = "UNKNOWN"
 
-# 窗口相对 ROI（x, y, w, h 比例）——按实测校准（2026-12-21）
-ROI_TOP_NAV = (0.60, 0.00, 0.40, 0.09)    # 顶部导航条（消息/通知/投稿）
-# 消息列表头部：这一块能同时读到独立的「搜索」文本和「消息(99+)」标题。
-# 裁剪范围很关键 —— 换成更宽的框，OCR 会把「消息(99+)」读成 '+66' + '消息'，
-# 就再也认不出列表页了（首页同一位置读到的也只是 '+66'，正好区分得开）。
-ROI_LIST_HEAD = (0.60, 0.02, 0.40, 0.15)
-ROI_CHAT_TOP = (0.62, 0.04, 0.36, 0.12)   # 聊天窗顶部（退出会话）
-ROI_CHAT_INPUT = (0.60, 0.80, 0.38, 0.18)  # 聊天输入区（底部）
-ROI_FRIEND_LIST = (0.30, 0.03, 0.70, 0.97)  # 消息面板里的会话/好友列表
+# 窗口相对 ROI（x, y, w, h 比例）——按实测校准（2026-12-21 真机）
+#
+# 抖音 PC 客户端是【三态】结构，必须靠互不重叠的特征区分：
+#
+#   ① 面板关闭态  右侧什么都不展开
+#   ② 会话列表态  右侧展开「消息 (99+)」面板：标题 + 搜索框 + 会话条目
+#   ③ 会话打开态  右侧展开单个聊天：好友名标题 + 底部「发送消息」输入框
+#
+# 关键：这三态在「顶栏」「主内容区」上的文字高度相似，只有右侧面板
+# 才有区分性特征。旧版把 ROI 开到 (0.30,0.03,0.70,0.97) 覆盖整个右侧，
+# 于是个人主页上的好友昵称也被当成"列表里有这个好友"，
+# 面板是否打开判不出来 —— 流程就以为已经进了列表，直接在主页上乱滚。
+ROI_TOP_NAV = (0.60, 0.00, 0.40, 0.075)    # 顶部导航条（消息/通知/投稿）
+# 右侧面板的「标题行 + 搜索框」合并区：列表态是「消息 (99+)」+「搜索」，
+# 会话态是好友昵称（+ 未读数），两者互不重叠。
+#
+# 裁剪尺寸是**实测踩出来的**（12-21 真机）：
+#   (0.75,0.085,0.19,0.05)  -> 列表态 ['消息','(+66)']，但读不到搜索框
+#   (0.75,0.085,0.19,0.12)  -> 列表态 ['(+66).','q搜索']，「消息」被吞
+#   (0.755,0.085,0.185,0.115)-> 列表态 ['消息(99+)','q搜索']  ← 两样都在
+#   同宽下会话态读出 ['99+','王佳豪','978']，与列表态不冲突。
+# 合并成一块，一次 OCR 就能判完，比分开扫快一倍。
+ROI_PANEL_TITLE = (0.755, 0.085, 0.185, 0.115)
+# 右侧面板的会话条目区：找好友就在这里找（**不能**再开宽）
+ROI_CONV_LIST = (0.75, 0.19, 0.25, 0.81)
+# 聊天输入区（面板底部）：会话态才有「发送消息」占位提示
+ROI_CHAT_INPUT = (0.72, 0.90, 0.26, 0.08)
+# 兼容旧名（外部代码/测试引用）
+ROI_LIST_HEAD = ROI_PANEL_TITLE
+ROI_CHAT_TOP = ROI_PANEL_TITLE
+ROI_PANEL_SEARCH = ROI_PANEL_TITLE
+ROI_FRIEND_LIST = ROI_CONV_LIST
 ROI_SIDE_NAV = (0.00, 0.05, 0.12, 0.45)    # 左侧竖排导航（精选/推荐/关注/朋友）
 
 
@@ -106,18 +135,21 @@ class PageDetector:
             click anchors['sixin_entry']
     """
 
-    # 判定规则（顺序即优先级）：
-    #   CHAT_OPEN  : ROI 内出现「退出会话」
-    #   MESSAGE_LIST: 「搜索」或列表特征（99+）且没有「退出会话」
-    #   HOME       : 顶部导航有「消息」（且非上面两种）
-    # 特征词故意用多候选（OCR 对同一 UI 偶发不同读法）
+    # ── 三态判据（真机实测，三者互不重叠）──
+    #
+    #   会话打开态 CHAT_OPEN : 面板底部出现「发送消息」占位提示
+    #   会话列表态 MESSAGE_LIST: 面板标题是「消息」+ 搜索框存在
+    #   面板关闭态 HOME      : 顶栏有「消息」入口，右侧面板没展开
+    #
+    # 「发送消息」是唯一只在会话打开态出现的文字，优先级最高；
+    # 「消息 (99+)」标题 + 「搜索」框共同确认列表态（单靠 99+ 不够，
+    # 顶栏的未读徽标也是 99+）。
 
     CHAT_EXIT_WORDS = ["退出会话", "退出"]
     SEARCH_WORDS = ["搜索", "查找"]
-    # 「消息 (99+)」标题特征。'99+' 在首页/视频页右上角也有（未读徽标），
-    # 单独用它会把视频页误判成列表页 —— 流程因此不依赖这个状态判定，
-    # 改用「好友列表里能不能看到已知好友」作为判据。
-    LIST_TITLE_WORDS = ["99+", "消息("]
+    # 面板标题「消息 (99+)」的识别对裁剪范围敏感：有时读成整块
+    # 「消息(99+)」，有时读成「消息」+「(+66)」两块 —— 两种都认。
+    LIST_TITLE_WORDS = ["消息", "消息("]
     HOME_NAV_WORDS = ["消息", "私信"]
     # 私信面板展开后，底部输入框会出现占位提示。
     # 抖音 PC 私信是**右侧展开面板**（不是独立聊天页），压根没有
@@ -126,12 +158,11 @@ class PageDetector:
     CHAT_INPUT_WORDS = ["发送消息", "发消息", "输入消息"]
 
     def __init__(self, ocr_client, roi_top_nav=ROI_TOP_NAV,
-                 roi_list_head=ROI_LIST_HEAD, roi_chat_top=ROI_CHAT_TOP,
+                 roi_panel_title=ROI_PANEL_TITLE,
                  roi_chat_input=ROI_CHAT_INPUT):
         self.ocr = ocr_client
         self.roi_top_nav = roi_top_nav
-        self.roi_list_head = roi_list_head
-        self.roi_chat_top = roi_chat_top
+        self.roi_panel_title = roi_panel_title
         self.roi_chat_input = roi_chat_input
 
     def detect(self, img):
@@ -140,15 +171,15 @@ class PageDetector:
         返回 (state, anchors)：
           state   : HOME / MESSAGE_LIST / CHAT_OPEN / UNKNOWN
           anchors : dict，各锚点的【窗口相对】坐标：
-              sixin_entry   首页私信入口（HOME 时有）
-              search_box    消息列表搜索框（MESSAGE_LIST 时有）
-              chat_exit     聊天窗退出按钮（CHAT_OPEN 时有）
+              sixin_entry   顶栏消息入口（HOME 时有）
+              search_box    面板搜索框（MESSAGE_LIST 时有）
+              panel_title   面板标题（MESSAGE_LIST 时有）
+              chat_input    聊天输入框（CHAT_OPEN 时有）
 
-        判定依据（7-28 真实截图验证）：
-          - 首页也有顶部搜索框，所以 MESSAGE_LIST 不能只看"搜索"，
-            必须同时看到「消息 (99+)」这类会话列表标题；
-          - 首页右上同样有"消息"字样，CHAT 判定要先于 HOME，
-            且"退出"字样只认聊天窗顶部 ROI 内的出现。
+        判定顺序按「最可靠的结论优先」：
+          1. 会话态 —— 底部有「发送消息」，别的状态绝不会有
+          2. 列表态 —— 面板标题是「消息」且有「搜索」框
+          3. 关闭态 —— 顶栏有「消息」入口
         """
         anchors = {}
         if img is None:
@@ -158,8 +189,7 @@ class PageDetector:
         # 而 poll_until 只有一个 8s 窗口，所以按"最可能的结论优先"排序，
         # 一旦能定状态就立刻返回，不再扫后面的 ROI。
 
-        # 1) 私信面板是否展开：底部输入框占位提示
-        #    （抖音 PC 私信是右侧展开面板，没有「退出会话」按钮）
+        # ① 会话态：底部输入框占位提示「发送消息」
         input_blocks = _ocr_blocks(_roi_crop(img, self.roi_chat_input), self.ocr)
         input_center = None
         for word in self.CHAT_INPUT_WORDS:
@@ -168,31 +198,36 @@ class PageDetector:
                 anchors['chat_input'] = self._roi_to_img_coords(
                     input_center, self.roi_chat_input, img)
                 break
-
-        # 2) 聊天窗顶部：退出按钮（顺带当列表标题的第二来源）
-        chat_blocks = _ocr_blocks(_roi_crop(img, self.roi_chat_top), self.ocr)
-        exit_center = None
-        for word in self.CHAT_EXIT_WORDS:
-            exit_center = _find_text(chat_blocks, word)
-            if exit_center:
-                anchors['chat_exit'] = self._roi_to_img_coords(
-                    exit_center, self.roi_chat_top, img)
-                break
-
-        if exit_center or input_center:
+        if input_center:
             return CHAT_OPEN, anchors
 
-        # 3) 消息列表头部：搜索框
-        head_blocks = _ocr_blocks(_roi_crop(img, self.roi_list_head), self.ocr)
+        # ② 面板标题行 + 搜索框（合并成一次 OCR）-> 会话列表态
+        panel_blocks = _ocr_blocks(
+            _roi_crop(img, self.roi_panel_title), self.ocr)
+
         search_center = None
         for word in self.SEARCH_WORDS:
-            search_center = _find_text(head_blocks, word)
+            search_center = _find_text(panel_blocks, word)
             if search_center:
                 anchors['search_box'] = self._roi_to_img_coords(
-                    search_center, self.roi_list_head, img)
+                    search_center, self.roi_panel_title, img)
                 break
 
-        # 4) 顶部导航：首页私信入口（同时是列表标题的第三来源）
+        title_center = None
+        for word in self.LIST_TITLE_WORDS:
+            title_center = _find_text(panel_blocks, word)
+            if title_center:
+                anchors['panel_title'] = self._roi_to_img_coords(
+                    title_center, self.roi_panel_title, img)
+                break
+
+        # 标题 + 搜索框同时在 -> 确定是会话列表页
+        # （只有标题不够：主页顶部也有「消息」；只有搜索框不够：
+        #  主页顶部有「搜索你感兴趣的内容」）
+        if search_center and title_center:
+            return MESSAGE_LIST, anchors
+
+        # ③ 顶栏消息入口 -> 面板关闭（首页）
         nav_blocks = _ocr_blocks(_roi_crop(img, self.roi_top_nav), self.ocr)
         sixin_center = None
         for word in self.HOME_NAV_WORDS:
@@ -201,17 +236,6 @@ class PageDetector:
                 anchors['sixin_entry'] = self._roi_to_img_coords(
                     sixin_center, self.roi_top_nav, img)
                 break
-
-        # 列表标题（「消息(99+)」）的识别对裁剪范围极其敏感：同一块文字
-        # 在 ROI_LIST_HEAD 里读不到、在 ROI_TOP_NAV 里才读得全（反之亦然）。
-        # 所以三处结果取并集 —— 少扫一处就会把列表页误判成首页。
-        has_list_title = any(
-            _find_text(blocks, w)
-            for w in self.LIST_TITLE_WORDS
-            for blocks in (head_blocks, chat_blocks, nav_blocks)
-        )
-        if search_center and has_list_title:
-            return MESSAGE_LIST, anchors
         if sixin_center:
             return HOME, anchors
 

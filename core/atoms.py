@@ -103,6 +103,51 @@ def is_state(*states: str) -> Callable:
     return _is_state
 
 
+def click_target_and_wait(name: str, expect_states, timeout: float = 6.0,
+                          settle: float = 1.0) -> Callable:
+    """原子：点击一个目标，并轮询确认页面真的变成了期望状态。
+
+    这是"先断言状态，再决定动作"的落实点。盲点（点了就往下走）会让
+    后续步骤在错误的页面上执行 —— 实测中表现为"点完消息入口就开始在
+    视频页里乱滚找好友"。
+
+    expect_states 可以是单个状态字符串，也可以是状态集合。
+    """
+    if isinstance(expect_states, str):
+        expect_states = (expect_states,)
+    wanted = set(expect_states)
+
+    def _click_and_wait(ctx: RunContext):
+        loc = target_locator(name)
+        if loc is None:
+            return False
+        pt = loc.find(ctx)
+        if not pt:
+            logger.info(f"点击 {name} 失败：所有策略都没找到")
+            return False
+        ok = ctx.actions.click(pt[0], pt[1])
+        if not ok:
+            return False
+        ctx.invalidate()
+        logger.info(f"点击 {name} @窗口{pt} ({loc.describe()})")
+
+        # 轮询等页面切换（面板展开有动画/延迟）
+        deadline = time.time() + timeout
+        last_state = None
+        while time.time() < deadline:
+            time.sleep(settle)
+            ctx.invalidate()
+            state, _ = ctx.detect_current()
+            last_state = state
+            if state in wanted:
+                logger.info(f"{name} 点击后状态 = {state}")
+                return True
+        logger.warning(f"{name} 点击后未进入 {sorted(wanted)}（实际 {last_state}）")
+        return False
+    _click_and_wait.step_label = f"click_target_and_wait({name})"
+    return _click_and_wait
+
+
 def is_not_state(*states: str) -> Callable:
     """原子：断言当前页面状态不属于给定集合（用来做前置排除）。"""
     unwanted = set(states)
@@ -230,10 +275,12 @@ def target_exists(name: str) -> Callable:
 
 
 def any_friend_visible(roi=None) -> Callable:
-    """原子：好友列表区域里是否出现了任意一个已知好友的名字。
+    """原子：会话列表区里是否出现了任意一个已知好友的名字。
 
-    用来判断「消息面板是不是已经打开」—— 比认页面标题可靠得多：
-    面板里只要有好友条目就说明开着，而且这些名字正是接下来要找的目标。
+    roi 必须限定在**右侧面板的会话条目区**（ROI_CONV_LIST）。
+    开太宽（比如覆盖整个右侧 0.30~1.00）会把个人主页上的好友昵称
+    也算进来 —— 那是"正在看这个人的主页"，不是"会话列表里有这个人"，
+    判成"面板已开"就会跳过点消息入口，然后在主页上到处乱滚。
     """
     def _visible(ctx: RunContext):
         img = ctx.snapshot()
@@ -324,6 +371,54 @@ def click_last() -> Callable:
         return ok
     _click.step_label = "click_last"
     return _click
+
+
+def click_panel_back() -> Callable:
+    """原子：点右侧面板标题行左侧的返回箭头 ‹（会话态 -> 会话列表态）。
+
+    抖音 PC 私信面板是两级结构，实测**按 ESC 关不掉会话**（ESC 被
+    页面其它逻辑吃掉，面板纹丝不动），只有点这个 ‹ 箭头才退回列表。
+
+    箭头位置按窗口实际像素算：它在面板标题行的最左侧，
+    面板左边界随窗口宽度变化，所以用比例 x 定位（面板占右侧约 1/4）。
+    """
+    def _back(ctx: RunContext):
+        rect = ctx.capture.rect
+        if not rect:
+            return False
+        x = int(0.759 * rect[2])
+        y = int(0.105 * rect[3])
+        ok = ctx.actions.click(x, y)
+        if ok:
+            ctx.invalidate()
+            logger.info(f"点击面板返回箭头 @窗口({x},{y})")
+        return ok
+    _back.step_label = "click_panel_back"
+    return _back
+
+
+def click_panel_close() -> Callable:
+    """原子：点右侧面板标题行右端的 × （关掉整个面板）。
+
+    面板宽度固定（贴着窗口右边缘），所以 × 的位置用比例 x 定位。
+    OCR 认不出这个叉号图标（会被读成「心」/「x」等），只能靠坐标。
+
+    只在**会话列表态**用 —— 会话态的 × 位置不同，且那个位置有
+    「复制链接」图标，用错会点到别的东西。
+    """
+    def _close(ctx: RunContext):
+        rect = ctx.capture.rect
+        if not rect:
+            return False
+        x = int(0.965 * rect[2])
+        y = int(0.103 * rect[3])
+        ok = ctx.actions.click(x, y)
+        if ok:
+            ctx.invalidate()
+            logger.info(f"点击面板关闭按钮 @窗口({x},{y})")
+        return ok
+    _close.step_label = "click_panel_close"
+    return _close
 
 
 def click_at(point) -> Callable:

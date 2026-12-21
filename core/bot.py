@@ -30,13 +30,16 @@ import logging
 import time
 from typing import Callable, Dict, Optional
 
-from core.atoms import (any_friend_visible, click_at, click_last, click_target,
-                        escape_back, find_avatar, find_target, find_template,
-                        find_text, focus_window, input_cleared, is_not_state,
-                        is_state, paste_at, press_key, probe_head,
-                        probe_text_visible, scroll_by, scroll_to_top,
-                        target_exists, target_roi, target_spec, wait)
-from core.page_state import CHAT_OPEN, HOME, MESSAGE_LIST, ROI_CHAT_INPUT
+from core.atoms import (any_friend_visible, click_at, click_last,
+                        click_panel_back, click_panel_close, click_target,
+                        click_target_and_wait, escape_back, find_avatar,
+                        find_target, find_template, find_text, focus_window,
+                        input_cleared, is_not_state, is_state, paste_at,
+                        press_key, probe_head, probe_text_visible, scroll_by,
+                        scroll_to_top, target_exists, target_roi, target_spec,
+                        wait)
+from core.page_state import (CHAT_OPEN, HOME, MESSAGE_LIST, ROI_CHAT_INPUT,
+                             ROI_CONV_LIST)
 from core.steps import (RunContext, StepOutcome, StepError, prepare, run, seq,
                          any_of, recover, poll_until, repeat_until, optional,
                          wait as wait_step, ensure_state, anchor,
@@ -48,10 +51,13 @@ from services.send_log import log_send
 
 logger = logging.getLogger(__name__)
 
-# 兼容旧引用：实际取值以 config.json 的 targets 段为准
-FRIEND_LIST_ROI = target_roi('friend_list', (0.63, 0.05, 0.35, 0.93))
+# 会话列表区（右侧面板的条目区）——找好友只在这里找
+FRIEND_LIST_ROI = target_roi('friend_list', ROI_CONV_LIST)
 SEND_ROI = target_roi('send_button', (0.60, 0.80, 0.38, 0.18))
 INPUT_POINT = (0.72, 0.88)   # 聊天输入区（窗口比例点）
+
+# 面板返回箭头（会话态 -> 会话列表态）：在面板标题行最左侧
+PANEL_BACK_POINT = (0.759, 0.105)
 
 
 # ─── 窗口绑定原子（补在 steps 之上，属于业务层） ───
@@ -77,21 +83,36 @@ def ensure_window(timeout: float = 10.0) -> Callable:
 # ══════════════════════════════════════════════════════════════════════
 
 def flow_enter_message_list() -> Callable:
-    """组合：进消息列表页。
+    """组合：进会话列表页（**点完必须验证**）。
 
-    这里**不**断言页面状态 —— 消息面板的标题 OCR 在不同裁剪下读法不稳
-    （「消息(99+)」会读成 '消息' + '99+'），而 '99+' 在首页/视频页右上角
-    也有，用它当判据会把视频页误判成列表页，流程就会跳过「点消息入口」
-    直接在视频页里找好友，必然找不到。
+    真机实测的三个关键事实（2026-12-21）：
 
-    改用最可靠的信号：**好友列表里能不能看到已知好友**。
-    面板开着的时候名单就在那儿，看不到就是没开，点一下入口即可。
+    1. 顶栏「消息」是 **toggle**：面板开着时点它会**关掉**面板，
+       关着时点它才展开。所以"点一下就往下走"必然错一半。
+    2. 右侧面板有两级：会话列表 -> 点某个会话 -> 聊天。
+       聊天态按 ESC **关不掉**（实测无效），必须点面板标题行左侧的
+       返回箭头 ‹ 才会退回列表。
+    3. 面板标题「消息 (99+)」+ 搜索框，是会话列表态的可靠特征；
+       底部「发送消息」输入框是聊天态的可靠特征。
+
+    所以这里的每一步都带状态验证，验证不过就换一条路，
+    绝不带着"没进列表"的假设继续往下找好友（那正是"胡乱翻动"的来源）。
     """
     return any_of(
-        seq(any_friend_visible(roi=FRIEND_LIST_ROI), label="面板已开"),
-        seq(click_target('message_entry'), wait(2.0)),
-        seq(escape_back(), wait(1.2),
-            click_target('message_entry'), wait(2.0)),
+        # 已经在列表页
+        seq(is_state(MESSAGE_LIST), label="已在会话列表"),
+
+        # 会话态：点面板返回箭头退回列表（ESC 对会话态无效）
+        seq(is_state(CHAT_OPEN),
+            click_panel_back(),
+            label="会话退回列表"),
+
+        # 其它状态：点顶栏消息入口，并确认真的展开了列表
+        seq(is_not_state(CHAT_OPEN),
+            click_target_and_wait('message_entry', {MESSAGE_LIST},
+                                  timeout=8.0, settle=1.0),
+            label="点消息入口进列表"),
+
         label="enter_message_list",
     )
 
@@ -99,17 +120,18 @@ def flow_enter_message_list() -> Callable:
 def flow_open_conversation(name: str, avatar_text: str = "",
                            avatar_image: str = "",
                            max_rounds: int = 12) -> Callable:
-    """组合：在会话列表里找到好友并点开。
+    """组合：在**会话列表**里找到好友并点开。
 
     识别方式任选其一（命中任一即算找到）：
       OCR 文字    : 好友的识别文字 avatar_text（为空则用昵称 name）
       头像模板图  : avatar_image 指定的会话条目模板图
 
-    每轮：先找名字 -> 找到了就点；没找到就往下滚一屏。
-    往下滚完还没找到 -> 滚回列表顶部再来一轮
-    （原 v7 设计里的"滚回顶部重找"恢复链，v7.1 重写时丢了）。
+    搜索范围严格限定在右侧面板的会话条目区（ROI_CONV_LIST）。
+    开太宽会把个人主页上的好友昵称也扫进来 —— 点那个等于点主页上的
+    名字，点了不会打开会话，于是流程只能一直往下滚（"胡乱翻动"）。
 
-    纯组合器表达，没有任何隐藏的 if/else。
+    每轮：先找名字 -> 找到了就点；没找到就往下滚一屏。
+    往下滚完还没找到 -> 滚回列表顶部再来一轮。
     """
     def _round():
         branches = []
@@ -164,10 +186,20 @@ def flow_paste_and_send(message: str) -> Callable:
 
 
 def flow_close_conversation() -> Callable:
-    """组合：关闭私信面板（点右上角 ×，点不到就 ESC）。"""
+    """组合：关掉私信面板。
+
+    面板有两级，退法不同（真机实测）：
+      会话态   -> 点标题行的返回箭头 ‹ 退回会话列表
+      列表态   -> 点标题行右端的 × 关掉整个面板
+    ESC 对会话态**无效**，所以不能把它当主路径。
+    """
     return any_of(
-        click_target('close_panel'),
-        escape_back(),
+        # 会话态：退回列表
+        seq(is_state(CHAT_OPEN), click_panel_back(), wait(0.8)),
+        # 列表态：关掉面板
+        seq(is_state(MESSAGE_LIST), click_panel_close(), wait(0.8)),
+        # 兜底
+        seq(click_panel_close(), wait(0.8)),
         label="close_conversation",
     )
 
@@ -178,10 +210,12 @@ def flow_send_to_friend(name: str, message: str, avatar_text: str = "",
     return seq(
         ensure_window(),
 
-        # ① 私信面板开着的话先关掉 —— 否则"找好友"会点到面板内部
-        optional(seq(is_state(CHAT_OPEN), click_target('close_panel'))),
+        # ① 私信面板开着的话先退到会话列表 ——
+        #    否则"找好友"会在错误的层级里找（会话面板里也有好友昵称，
+        #    找到的是标题栏，点它等于没点）。
+        optional(seq(is_state(CHAT_OPEN), click_panel_back(), wait(1.0))),
 
-        # ② 进消息列表页
+        # ② 进会话列表页（每一步都带状态验证）
         flow_enter_message_list(),
 
         # ③ 在会话列表里找到这个好友并点开（OCR 文字 / 头像模板图）
@@ -198,7 +232,7 @@ def flow_send_to_friend(name: str, message: str, avatar_text: str = "",
         #    但结论会写进发送记录
         optional(poll_until(input_cleared(message), timeout=3)),
 
-        # ⑦ 收尾：关掉面板
+        # ⑦ 收尾：关掉面板（会话态退回列表，列表态关面板）
         optional(flow_close_conversation()),
         label=f"send_to({name})",
     )
