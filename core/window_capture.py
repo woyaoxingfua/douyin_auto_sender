@@ -97,6 +97,29 @@ def _get_window_title(hwnd) -> str:
     return buf.value
 
 
+def _get_window_class(hwnd) -> str:
+    """窗口类名。"""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def is_gpu_composited(hwnd) -> bool:
+    """窗口是否是 GPU 合成（Electron / CEF / Chrome）。
+
+    这类窗口的画面在 GPU 上合成，Windows 的 PrintWindow / BitBlt **拿不到
+    新帧** —— 只能拿到首次渲染的那一帧，之后所有识别都基于过期画面
+    （点"朋友"页面不跳转、状态判定乱跳都是这个原因）。
+    实测抖音 PC 客户端正是 CEF 窗口，只有整屏截屏（screen 模式）能拿到实时画面。
+    """
+    cls = _get_window_class(hwnd).lower()
+    return any(k in cls for k in ('chrome_widgetwin', 'cef-', 'electron',
+                                  'chromium'))
+
+
 def _get_window_pid(hwnd) -> int:
     pid = ctypes.wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -126,12 +149,15 @@ def find_douyin_hwnd() -> Optional[int]:
             rect = ctypes.wintypes.RECT()
             GetWindowRect(hwnd, ctypes.byref(rect))
             w, h = rect.right - rect.left, rect.bottom - rect.top
-            if w < 300 or h < 300:
+            iconic = bool(IsIconic(hwnd))
+            # 最小化的窗口 rect 是 (-32000,-32000) 199x34，会被尺寸门槛误杀，
+            # 于是"抖音被最小化"就变成了"找不到抖音窗口"。
+            if not iconic and (w < 300 or h < 300):
                 return True
             results.append({
                 'hwnd': hwnd, 'title': title, 'matched': matched,
                 'x': rect.left, 'y': rect.top, 'w': w, 'h': h,
-                'is_iconic': bool(IsIconic(hwnd)),
+                'is_iconic': iconic,
             })
         except Exception:
             pass
@@ -151,7 +177,24 @@ def find_douyin_hwnd() -> Optional[int]:
                 area = win['w'] * win['h']
                 if area > best_area:
                     best, best_area = win, area
-    return best['hwnd'] if best else None
+    if best is None:
+        # 全部最小化：也认它，恢复交给调用方（否则报"未找到窗口"）
+        for win in results:
+            if '抖音' in win['matched']:
+                best = win
+                break
+        if best is None and results:
+            best = results[0]
+    if best is None:
+        return None
+    if best.get('is_iconic'):
+        # 最小化的窗口先把 DWM 边界算出来（此时 GetWindowRect 是 -32000）
+        try:
+            user32.ShowWindow(best['hwnd'], 9)      # SW_RESTORE
+            time.sleep(0.4)
+        except Exception:
+            pass
+    return best['hwnd']
 
 
 # ─── DWM 真实边界：GetWindowRect 拿到的是含阴影的 inflated 边框 ───
@@ -254,6 +297,7 @@ class WindowCapture:
         self.hwnd = hwnd
         self.capture_mode = capture_mode
         self._last_mode = None
+        self._last_foreground = 0.0
 
     # ── 工厂 ──
 
@@ -291,21 +335,107 @@ class WindowCapture:
 
     # ── 截图 ──
 
+    def is_occluded(self) -> bool:
+        """窗口是否被别的窗口挡住（screen 模式截屏的前提）。
+
+        screen 模式截的是屏幕区域，窗口被遮挡就只会截到遮挡物。
+        沿 z 序**向上**找（GW_HWNDNEXT = 更靠前的窗口），看有没有完全盖住它的。
+        注意方向：GW_HWNDPREV 是往下层找，用它永远找不到遮挡者。
+        """
+        try:
+            u = ctypes.windll.user32
+            rect = self.rect
+            if not rect:
+                return False
+            x, y, w, h = rect
+            hwnd_above = u.GetWindow(self.hwnd, 2)   # GW_HWNDNEXT：z 序更靠前
+            seen = 0
+            while hwnd_above and seen < 64:
+                seen += 1
+                r = ctypes.wintypes.RECT()
+                u.GetWindowRect(hwnd_above, ctypes.byref(r))
+                if (u.IsWindowVisible(hwnd_above)
+                        and r.left <= x and r.top <= y
+                        and r.right >= x + w and r.bottom >= y + h):
+                    return True
+                hwnd_above = u.GetWindow(hwnd_above, 2)
+            return False
+        except Exception:
+            return False
+
+    def ensure_foreground(self) -> bool:
+        """把窗口提到前台。
+
+        Windows 不允许后台进程直接 SetForegroundWindow（会被静默拒绝），
+        必须先 AttachThreadInput 挂到前台线程上再抢 —— 否则 screen
+        模式截到的还是终端/IDE，OCR 自然认不出好友。
+        """
+        try:
+            u = ctypes.windll.user32
+            hwnd = self.hwnd
+            fg = u.GetForegroundWindow()
+            cur_tid = u.GetWindowThreadProcessId(fg, None) if fg else 0
+            tgt_tid = u.GetWindowThreadProcessId(hwnd, None)
+            attached = False
+            if cur_tid and cur_tid != tgt_tid:
+                attached = bool(u.AttachThreadInput(cur_tid, tgt_tid, True))
+            try:
+                u.ShowWindow(hwnd, 9)          # SW_RESTORE
+                u.BringWindowToTop(hwnd)
+                # 按住 ALT 再置前：绕过 Windows 的"前台锁"限制
+                # （后台进程直接 SetForegroundWindow 会被静默拒绝）
+                u.keybd_event(0x12, 0, 0, 0)
+                u.SetForegroundWindow(hwnd)
+                u.keybd_event(0x12, 0, 0x0002, 0)
+                u.SetActiveWindow(hwnd)
+            finally:
+                if attached:
+                    u.AttachThreadInput(cur_tid, tgt_tid, False)
+            time.sleep(0.3)
+            # 确认真的抢到了前台，没抢到就再试一次
+            if u.GetForegroundWindow() != hwnd:
+                u.BringWindowToTop(hwnd)
+                u.SetForegroundWindow(hwnd)
+                time.sleep(0.2)
+            return u.GetForegroundWindow() == hwnd
+        except Exception as e:
+            logger.debug(f"置前窗口失败: {e}")
+            return False
+
     def capture(self):
         """截窗口内容，返回 PIL Image。
 
-        模式自动降级：print 黑图/失败 → bitblt → screen。
+        模式选择：
+          * GPU 合成窗口（Electron/CEF，如抖音 PC 客户端）-> 只能用 screen
+            模式整屏截取。PrintWindow/BitBlt 拿不到新帧（画面会停在
+            首次渲染那一张），识别会全部基于过期画面。
+          * 普通窗口 -> print 优先，失败自动降级 bitblt -> screen。
+
+        screen 模式会先检查遮挡，被挡就自动把窗口提到前台再截。
+
         记录 _last_mode 供探针/日志诊断当前实际在用哪种方式。
         """
         errors = []
 
-        modes = [self.capture_mode]
-        if self.capture_mode != self.CAPTURE_SCREEN:
-            modes.append(self.CAPTURE_BITBLT)
-        modes.append(self.CAPTURE_SCREEN)
+        if is_gpu_composited(self.hwnd):
+            # GPU 合成：print/bitblt 只会返回陈旧帧，直接用 screen
+            modes = [self.CAPTURE_SCREEN]
+        else:
+            modes = [self.capture_mode]
+            if self.capture_mode != self.CAPTURE_SCREEN:
+                modes.append(self.CAPTURE_BITBLT)
+            modes.append(self.CAPTURE_SCREEN)
 
         for mode in modes:
             try:
+                if mode == self.CAPTURE_SCREEN:
+                    # screen 截的是屏幕区域：窗口不在前台/被挡就只会截到
+                    # 别的画面。识别阶段用户点别处是常态，所以每次都要
+                    # 把抖音拉回前台 —— 但加节流，避免一轮识别里反复抢焦点。
+                    now = time.time()
+                    if now - self._last_foreground >= 1.0:
+                        self._last_foreground = now
+                        self.ensure_foreground()
                 img = getattr(self, f"_capture_{mode}")()
                 if img is not None and self._looks_valid(img):
                     self._last_mode = mode
@@ -454,23 +584,35 @@ def demo_probe(save_dir: str = ".") -> dict:
 
     给 tools/capture_probe.py 调用：夜间无人值守可安全运行，
     验证 hwnd 绑定、截图模式、DWM 边界是否正常。
+
+    关键：直接调各模式的私有实现来测（走 capture() 会被 GPU 合成判定
+    强制改成 screen，测出来的就不是那个模式了）；并标注该模式
+    「能否拿到实时画面」—— 尺寸对不等于画面是新的。
     """
     hwnd = find_douyin_hwnd()
     if not hwnd:
         return {"ok": False, "error": "未找到抖音窗口"}
 
+    gpu = is_gpu_composited(hwnd)
     info = {"ok": True, "hwnd": hwnd, "title": _get_window_title(hwnd),
-            "rect": get_window_rect(hwnd), "modes": {}}
+            "rect": get_window_rect(hwnd), "modes": {},
+            "window_class": _get_window_class(hwnd),
+            "gpu_composited": gpu}
 
     cap = WindowCapture(hwnd)
     for mode in (WindowCapture.CAPTURE_PRINT, WindowCapture.CAPTURE_BITBLT,
                  WindowCapture.CAPTURE_SCREEN):
         try:
-            cap.capture_mode = mode
-            img = cap.capture()
+            # 直调私有实现，绕过 capture() 的自动模式选择
+            img = getattr(cap, f"_capture_{mode}")()
             valid = img is not None and WindowCapture._looks_valid(img)
+            # GPU 合成窗口：print/bitblt 只能拿到首次渲染那一帧，
+            # 画面永远不更新 —— 尺寸对但内容是陈旧的，比失败更坑。
+            realtime = bool(valid) and (mode == WindowCapture.CAPTURE_SCREEN
+                                        or not gpu)
             info["modes"][mode] = {
                 "valid": valid,
+                "realtime": realtime,
                 "size": (img.size if img is not None else None),
             }
             if valid:
@@ -478,5 +620,6 @@ def demo_probe(save_dir: str = ".") -> dict:
                 img.save(out)
                 info["modes"][mode]["saved"] = out
         except Exception as e:
-            info["modes"][mode] = {"valid": False, "error": str(e)}
+            info["modes"][mode] = {"valid": False, "realtime": False,
+                                   "error": str(e)}
     return info

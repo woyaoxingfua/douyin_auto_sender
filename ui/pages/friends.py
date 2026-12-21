@@ -10,8 +10,10 @@ import dearpygui.dearpygui as dpg
 
 from core.config import (config_store, project_path, COMMON_CITIES,
                          search_city_by_name)
+from core.locators import RECOGNIZE_MODE_CHOICES, RECOGNIZE_MODE_VALUES
 from ui.theme import C_AMBER, C_TEXT_DIM, C_TEXT_MUTE, C_GREEN, C_RED
-from ui.widgets import TagStore, show_toast
+from ui.widgets import (TagStore, show_toast, page_header, list_templates,
+                        template_path)
 
 
 class FriendsPage:
@@ -21,6 +23,7 @@ class FriendsPage:
         self._current_index = -1
 
     def build(self):
+        page_header("好友", "识别方式可任选：OCR 昵称 / 头像模板图，命中任一即算找到")
         with dpg.group(horizontal=True):
             # 左：列表
             with dpg.child_window(width=300, border=True):
@@ -40,8 +43,6 @@ class FriendsPage:
             # 右：编辑
             with dpg.child_window(border=True):
                 dpg.add_text("好友详情", color=C_AMBER)
-                dpg.add_text("v7 识别方式 = OCR 文字（好友在私信列表显示的名字），"
-                             "不需要再截头像/配屏幕区域", color=C_TEXT_DIM, wrap=520)
                 dpg.add_separator()
                 self.tags.set('friend_nickname',
                               dpg.add_input_text(label="昵称（必填）",
@@ -61,6 +62,29 @@ class FriendsPage:
                               dpg.add_text("  ·  ".join(f"{c} {cid}"
                                                         for c, cid in COMMON_CITIES[:6]),
                                            color=C_TEXT_DIM, wrap=0))
+
+                dpg.add_separator()
+                dpg.add_text("识别方式（命中任一即算找到）", color=C_AMBER)
+                self.tags.set('friend_avatar_text',
+                              dpg.add_input_text(label="OCR 文字", width=260,
+                                                 hint="私信列表里显示的名字"))
+                with dpg.group(horizontal=True):
+                    self.tags.set('friend_avatar_image',
+                                  dpg.add_input_text(label="模板图", width=260,
+                                                     hint="control_images/xxx.png"))
+                    dpg.add_button(label="选择", width=60, height=24,
+                                   callback=self._pick_avatar)
+                with dpg.group(horizontal=True):
+                    dpg.add_text("模板图库:", color=C_TEXT_DIM)
+                    self.tags.set('friend_avatar_pick',
+                                  dpg.add_combo(self._template_choices(),
+                                                width=300,
+                                                callback=self._on_pick_template))
+                self.tags.set('friend_recognize_mode',
+                              dpg.add_combo(RECOGNIZE_MODE_CHOICES, width=300,
+                                            callback=lambda s, a: None))
+                dpg.add_text("识别模式留空 = 跟随全局设置（设置页可改）",
+                             color=C_TEXT_DIM)
                 dpg.add_spacer(height=8)
                 with dpg.group(horizontal=True):
                     dpg.add_button(label="保存修改", width=140, height=30,
@@ -68,6 +92,42 @@ class FriendsPage:
                     dpg.add_button(label="保存并新建", width=120, height=30,
                                    callback=self._save_and_new)
         self.reload()
+
+    # ─── 模板图 ───
+
+    @staticmethod
+    def _template_choices():
+        """模板图下拉选项（含"不使用"）。"""
+        return ["（不使用）"] + list_templates()
+
+    def _on_pick_template(self, sender, app_data):
+        """从模板图库里选一个，填进路径输入框。"""
+        name = app_data if isinstance(app_data, str) else ""
+        if not name or name == "（不使用）":
+            dpg.set_value(self.tags.get('friend_avatar_image'), "")
+            return
+        dpg.set_value(self.tags.get('friend_avatar_image'),
+                      template_path(name))
+
+    def _pick_avatar(self, sender=None, app_data=None):
+        """从文件对话框选一张模板图。"""
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            from core.config import project_path
+            root = tk.Tk()
+            root.withdraw()
+            fp = filedialog.askopenfilename(
+                title="选择模板图",
+                initialdir=project_path('control_images'),
+                filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp")])
+            root.destroy()
+            if fp:
+                dpg.set_value(self.tags.get('friend_avatar_image'),
+                              os.path.relpath(fp, project_path('.'))
+                              .replace('\\', '/'))
+        except Exception as e:
+            show_toast(f"选择失败: {e}")
 
     # ─── 数据 ───
 
@@ -89,22 +149,49 @@ class FriendsPage:
         dpg.set_value(self.tags.get('friend_nickname'), f.get('nickname', ''))
         dpg.set_value(self.tags.get('friend_city_name'), f.get('city_name', ''))
         dpg.set_value(self.tags.get('friend_location_id'), f.get('location_id', ''))
+        # 识别方式：OCR 文字 / 模板图 / 该好友单独的识别模式
+        dpg.set_value(self.tags.get('friend_avatar_text'),
+                      f.get('avatar_text', '') or f.get('nickname', ''))
+        dpg.set_value(self.tags.get('friend_avatar_image'),
+                      f.get('avatar_image', ''))
+        mode = f.get('recognize_mode', '') or ''
+        try:
+            idx_mode = RECOGNIZE_MODE_VALUES.index(mode)
+        except ValueError:
+            idx_mode = 0
+        dpg.set_value(self.tags.get('friend_recognize_mode'),
+                      RECOGNIZE_MODE_CHOICES[idx_mode])
 
     def _new_friend(self, sender=None, app_data=None):
         self._current_index = -1
         dpg.set_value(self.tags.get('friend_nickname'), '')
         dpg.set_value(self.tags.get('friend_city_name'), '北京')
         dpg.set_value(self.tags.get('friend_location_id'), '101010100')
+        dpg.set_value(self.tags.get('friend_avatar_text'), '')
+        dpg.set_value(self.tags.get('friend_avatar_image'), '')
+        dpg.set_value(self.tags.get('friend_recognize_mode'),
+                      RECOGNIZE_MODE_CHOICES[0])
 
     def _save_friend(self, sender=None, app_data=None, then_new=False):
         nickname = dpg.get_value(self.tags.get('friend_nickname')).strip()
         city_name = dpg.get_value(self.tags.get('friend_city_name')).strip()
         location_id = dpg.get_value(self.tags.get('friend_location_id')).strip()
+        avatar_text = dpg.get_value(self.tags.get('friend_avatar_text')).strip()
+        avatar_image = dpg.get_value(self.tags.get('friend_avatar_image')).strip()
+        mode_label = dpg.get_value(self.tags.get('friend_recognize_mode'))
+        try:
+            recognize_mode = RECOGNIZE_MODE_VALUES[
+                RECOGNIZE_MODE_CHOICES.index(mode_label)]
+        except ValueError:
+            recognize_mode = ""
         if not nickname:
             show_toast("昵称必填")
             return
         if not location_id:
             show_toast("城市 ID 必填（用速查表）")
+            return
+        if not avatar_text and not avatar_image:
+            show_toast("识别方式至少填一个：OCR 文字 或 模板图")
             return
 
         friend = {
@@ -112,9 +199,10 @@ class FriendsPage:
             "city_name": city_name or f"ID:{location_id}",
             "location_id": location_id,
             "city": location_id,
-            # v7 识别统一走 OCR 文字 = 昵称；保留旧字段兼容老分支
-            "avatar_text": nickname,
-            "avatar_image": "",
+            # 识别方式：OCR 文字 / 头像模板图，命中任一即算找到
+            "avatar_text": avatar_text or nickname,
+            "avatar_image": avatar_image,
+            "recognize_mode": recognize_mode,
         }
         cfg = config_store.get()
         friends = cfg.get('friends', [])

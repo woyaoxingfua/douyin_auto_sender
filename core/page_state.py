@@ -24,10 +24,16 @@ MESSAGE_LIST = "MESSAGE_LIST"
 CHAT_OPEN = "CHAT_OPEN"
 UNKNOWN = "UNKNOWN"
 
-# 窗口相对 ROI（x, y, w, h 比例）——用 07-28 截图反推的安全范围
+# 窗口相对 ROI（x, y, w, h 比例）——按实测校准（2026-12-21）
 ROI_TOP_NAV = (0.60, 0.00, 0.40, 0.09)    # 顶部导航条（消息/通知/投稿）
-ROI_LIST_HEAD = (0.60, 0.00, 0.40, 0.20)  # 消息列表头部（搜索框附近）
+# 消息列表头部：这一块能同时读到独立的「搜索」文本和「消息(99+)」标题。
+# 裁剪范围很关键 —— 换成更宽的框，OCR 会把「消息(99+)」读成 '+66' + '消息'，
+# 就再也认不出列表页了（首页同一位置读到的也只是 '+66'，正好区分得开）。
+ROI_LIST_HEAD = (0.60, 0.02, 0.40, 0.15)
 ROI_CHAT_TOP = (0.62, 0.04, 0.36, 0.12)   # 聊天窗顶部（退出会话）
+ROI_CHAT_INPUT = (0.60, 0.80, 0.38, 0.18)  # 聊天输入区（底部）
+ROI_FRIEND_LIST = (0.30, 0.03, 0.70, 0.97)  # 消息面板里的会话/好友列表
+ROI_SIDE_NAV = (0.00, 0.05, 0.12, 0.45)    # 左侧竖排导航（精选/推荐/关注/朋友）
 
 
 def _normalize(text: str) -> str:
@@ -77,11 +83,15 @@ def _ocr_blocks(img, ocr_client):
     return blocks
 
 
-def _find_text(blocks, keyword: str) -> Optional[tuple]:
-    """在 OCR 块里找关键词（归一化子串匹配），返回中心坐标。"""
+def _find_text(blocks, keyword: str, exact: bool = False) -> Optional[tuple]:
+    """在 OCR 块里找关键词（归一化子串匹配），返回中心坐标。
+
+    exact=True 时要求整块文字归一化后与关键词完全相等 —— 用于区分
+    发送按钮「发送」和输入框占位提示「发送消息」这类包含关系。
+    """
     target = _normalize(keyword)
     for norm, center in blocks:
-        if target in norm:
+        if (norm == target) if exact else (target in norm):
             return center
     return None
 
@@ -104,17 +114,25 @@ class PageDetector:
 
     CHAT_EXIT_WORDS = ["退出会话", "退出"]
     SEARCH_WORDS = ["搜索", "查找"]
-    # 「消息 (99+)」/「消息」列表页标题特征 —— 必须出现在列表头部 ROI，
-    # 用于区分"首页顶部搜索框"和"消息列表页搜索框"
+    # 「消息 (99+)」标题特征。'99+' 在首页/视频页右上角也有（未读徽标），
+    # 单独用它会把视频页误判成列表页 —— 流程因此不依赖这个状态判定，
+    # 改用「好友列表里能不能看到已知好友」作为判据。
     LIST_TITLE_WORDS = ["99+", "消息("]
     HOME_NAV_WORDS = ["消息", "私信"]
+    # 私信面板展开后，底部输入框会出现占位提示。
+    # 抖音 PC 私信是**右侧展开面板**（不是独立聊天页），压根没有
+    # 「退出会话」按钮 —— 靠退出按钮判 CHAT_OPEN 会永远判不出来，
+    # 必须改用输入框占位提示作为"面板已打开"的证据。
+    CHAT_INPUT_WORDS = ["发送消息", "发消息", "输入消息"]
 
     def __init__(self, ocr_client, roi_top_nav=ROI_TOP_NAV,
-                 roi_list_head=ROI_LIST_HEAD, roi_chat_top=ROI_CHAT_TOP):
+                 roi_list_head=ROI_LIST_HEAD, roi_chat_top=ROI_CHAT_TOP,
+                 roi_chat_input=ROI_CHAT_INPUT):
         self.ocr = ocr_client
         self.roi_top_nav = roi_top_nav
         self.roi_list_head = roi_list_head
         self.roi_chat_top = roi_chat_top
+        self.roi_chat_input = roi_chat_input
 
     def detect(self, img):
         """识别页面状态。
@@ -136,43 +154,64 @@ class PageDetector:
         if img is None:
             return UNKNOWN, anchors
 
-        # 1) 消息列表头部：搜索框 + 列表标题（一次 OCR）
-        head_img = _roi_crop(img, self.roi_list_head)
-        head_blocks = _ocr_blocks(head_img, self.ocr)
-        search_center = None
-        for word in self.SEARCH_WORDS:
-            search_center = _find_text(head_blocks, word)
-            if search_center:
-                anchors['search_box'] = self._roi_to_img_coords(search_center, self.roi_list_head, img)
-                break
-        has_list_title = any(_find_text(head_blocks, w) for w in self.LIST_TITLE_WORDS)
+        # OCR 次数直接决定状态判定速度（每次 ~0.4s），
+        # 而 poll_until 只有一个 8s 窗口，所以按"最可能的结论优先"排序，
+        # 一旦能定状态就立刻返回，不再扫后面的 ROI。
 
-        # 2) 聊天窗顶部：退出按钮（仅当不在"纯首页"形态时才可信；
-        #    首页消息浮层顶部没有"退出"，所以直接判定即可）
-        chat_img = _roi_crop(img, self.roi_chat_top)
-        chat_blocks = _ocr_blocks(chat_img, self.ocr)
+        # 1) 私信面板是否展开：底部输入框占位提示
+        #    （抖音 PC 私信是右侧展开面板，没有「退出会话」按钮）
+        input_blocks = _ocr_blocks(_roi_crop(img, self.roi_chat_input), self.ocr)
+        input_center = None
+        for word in self.CHAT_INPUT_WORDS:
+            input_center = _find_text(input_blocks, word)
+            if input_center:
+                anchors['chat_input'] = self._roi_to_img_coords(
+                    input_center, self.roi_chat_input, img)
+                break
+
+        # 2) 聊天窗顶部：退出按钮（顺带当列表标题的第二来源）
+        chat_blocks = _ocr_blocks(_roi_crop(img, self.roi_chat_top), self.ocr)
         exit_center = None
         for word in self.CHAT_EXIT_WORDS:
             exit_center = _find_text(chat_blocks, word)
             if exit_center:
-                anchors['chat_exit'] = self._roi_to_img_coords(exit_center, self.roi_chat_top, img)
+                anchors['chat_exit'] = self._roi_to_img_coords(
+                    exit_center, self.roi_chat_top, img)
                 break
 
-        # 3) 状态综合（优先级：CHAT > MESSAGE_LIST > HOME > UNKNOWN）
-        if exit_center:
+        if exit_center or input_center:
             return CHAT_OPEN, anchors
-        if search_center and has_list_title:
-            return MESSAGE_LIST, anchors
 
-        # 4) 首页私信入口（顶部导航）
-        nav_img = _roi_crop(img, self.roi_top_nav)
-        nav_blocks = _ocr_blocks(nav_img, self.ocr)
+        # 3) 消息列表头部：搜索框
+        head_blocks = _ocr_blocks(_roi_crop(img, self.roi_list_head), self.ocr)
+        search_center = None
+        for word in self.SEARCH_WORDS:
+            search_center = _find_text(head_blocks, word)
+            if search_center:
+                anchors['search_box'] = self._roi_to_img_coords(
+                    search_center, self.roi_list_head, img)
+                break
+
+        # 4) 顶部导航：首页私信入口（同时是列表标题的第三来源）
+        nav_blocks = _ocr_blocks(_roi_crop(img, self.roi_top_nav), self.ocr)
         sixin_center = None
         for word in self.HOME_NAV_WORDS:
             sixin_center = _find_text(nav_blocks, word)
             if sixin_center:
-                anchors['sixin_entry'] = self._roi_to_img_coords(sixin_center, self.roi_top_nav, img)
+                anchors['sixin_entry'] = self._roi_to_img_coords(
+                    sixin_center, self.roi_top_nav, img)
                 break
+
+        # 列表标题（「消息(99+)」）的识别对裁剪范围极其敏感：同一块文字
+        # 在 ROI_LIST_HEAD 里读不到、在 ROI_TOP_NAV 里才读得全（反之亦然）。
+        # 所以三处结果取并集 —— 少扫一处就会把列表页误判成首页。
+        has_list_title = any(
+            _find_text(blocks, w)
+            for w in self.LIST_TITLE_WORDS
+            for blocks in (head_blocks, chat_blocks, nav_blocks)
+        )
+        if search_center and has_list_title:
+            return MESSAGE_LIST, anchors
         if sixin_center:
             return HOME, anchors
 

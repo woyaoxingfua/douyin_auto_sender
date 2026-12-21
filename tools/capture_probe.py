@@ -41,22 +41,33 @@ def main():
 
     info = demo_probe(save_dir=args.save_dir)
     if not info.get("ok"):
-        print(f"\n✗ {info.get('error')} —— 请先打开抖音 PC 客户端（窗口可见）")
+        print(f"\n× {info.get('error')} —— 请先打开抖音 PC 客户端（窗口可见）")
         sys.exit(2)
 
     print(f"\n窗口: hwnd={info['hwnd']}  标题={info['title']!r}")
     print(f"DWM 真实边界: {info['rect']}")
+    print(f"窗口类: {info.get('window_class', '?')}")
+    if info.get("gpu_composited"):
+        print("⚠ 该窗口是 GPU 合成（Electron/CEF）。Windows 的 PrintWindow/BitBlt "
+              "拿不到新帧，\n  画面会停在首次渲染那一张 —— 尺寸正常但内容是陈旧的，"
+              "只有整屏截取能用。\n  因此运行任务时抖音窗口需要保持可见、不被遮挡。")
+
     print("\n截图模式验证：")
     best_mode = None
     for mode, result in info["modes"].items():
-        mark = "✓" if result.get("valid") else "✗"
+        mark = "√" if result.get("valid") else "×"
+        live = result.get("realtime")
+        live_mark = {True: "实时", False: "陈旧"}.get(live, "-")
         extra = result.get("saved") or result.get("error", "")
-        print(f"  [{mark}] {mode:<7} size={result.get('size')}  {extra}")
-        if result.get("valid") and best_mode is None:
+        print(f"  [{mark}] {mode:<7} 画面={live_mark:<4} "
+              f"size={result.get('size')}  {extra}")
+        if live and best_mode is None:
             best_mode = mode
     if not best_mode:
-        print("\n✗ 三种截图模式全部失败，请检查：窗口是否最小化/抖音版本")
+        print("\n× 没有可用的实时截图模式，请检查：窗口是否最小化/抖音版本")
         sys.exit(3)
+    if best_mode != "screen":
+        print(f"\n注意：当前实时模式是 {best_mode}")
 
     # 用可用模式跑状态识别
     from core.window_capture import find_douyin_hwnd
@@ -64,6 +75,7 @@ def main():
     cap = WindowCapture(hwnd, capture_mode=best_mode)
     detector = PageDetector(RapidLocalOCR())
 
+    prev = None
     for i in range(args.loop):
         img = cap.capture()
         if img is None:
@@ -79,6 +91,10 @@ def main():
                 print(f"  锚点 {k}: 窗口坐标 {v}")
         else:
             print("  （无锚点——若状态是 UNKNOWN，把 last_probe.png 发给维护者看看）")
+        # 画面新鲜度：相邻两帧完全一致说明画面没在更新
+        if prev is not None and prev.tobytes() == img.tobytes():
+            print("  [画面未变化] 若你刚才操作过抖音，说明截图拿到的是陈旧画面")
+        prev = img
         if args.loop > 1 and i < args.loop - 1:
             time.sleep(args.interval)
 

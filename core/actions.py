@@ -8,6 +8,7 @@
 
 bot.py 的节点只调这一层，测试时 mock 本模块即可完全离线。
 """
+import ctypes
 import logging
 import time
 
@@ -27,6 +28,24 @@ class WindowActions:
         self.capture = capture
 
     # ─── 基础 ───
+
+    def focus(self) -> bool:
+        """把绑定窗口置前，让后续按键真正落到它身上。
+
+        ESC 之类的按键只发给**前台**窗口；抖音没焦点时按 ESC 什么也不会发生
+        （实测：私信面板关不掉，ESC 全部被前台窗口吃掉）。
+        """
+        try:
+            u = ctypes.windll.user32
+            hwnd = int(self.capture.hwnd)
+            u.ShowWindow(hwnd, 9)          # SW_RESTORE
+            u.SetForegroundWindow(hwnd)
+            time.sleep(0.2)
+            logger.info(f"已聚焦窗口 {hwnd}")
+            return True
+        except Exception as e:
+            logger.warning(f"聚焦窗口失败: {e}")
+            return False
 
     def _to_screen(self, win_x, win_y):
         return self.capture.to_screen(int(win_x), int(win_y))
@@ -72,7 +91,12 @@ class WindowActions:
         return True
 
     def paste_text(self, win_x, win_y, text: str) -> bool:
-        """点输入区 -> 清空 -> 粘贴文本。返回是否执行完成。"""
+        """点输入区 -> 清空 -> 粘贴文本。返回是否执行完成。
+
+        注意：这里**不能**用剪贴板内容做"粘贴验证"——刚 copy 进去的文本
+        必然还在剪贴板里，验证永远通过，等于没验证。
+        真正的验证（OCR 输入框里有没有出现消息）放在 steps.paste_text。
+        """
         try:
             self.click(win_x, win_y, pause=0.3)
             self.hotkey('ctrl', 'a')
@@ -81,11 +105,6 @@ class WindowActions:
             time.sleep(0.2)
             self.hotkey('ctrl', 'v')
             time.sleep(0.5)
-            # 粘贴验证
-            pasted = pyperclip.paste()
-            if pasted is not None and text[:20] and text[:20] not in pasted:
-                logger.warning(f"粘贴验证失败: 期望前20字不在剪贴板中")
-                return False
             logger.info(f"已粘贴消息 ({len(text)} 字)")
             return True
         except Exception as e:

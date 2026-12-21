@@ -7,7 +7,7 @@ import dearpygui.dearpygui as dpg
 from services.send_log import (get_recent_records, get_today_stats,
                                get_stats_by_date, clear_all)
 from ui.theme import C_AMBER, C_GREEN, C_RED, C_TEXT_DIM
-from ui.widgets import TagStore, show_toast, show_modal
+from ui.widgets import TagStore, show_toast, show_modal, page_header, scrollable_text
 
 
 class HistoryPage:
@@ -15,8 +15,7 @@ class HistoryPage:
         self.tags = tags
 
     def build(self):
-        dpg.add_text("发送记录", color=C_AMBER)
-        dpg.add_separator()
+        page_header("发送记录", "成功/失败留痕，支持导出 CSV")
         with dpg.group(horizontal=True):
             self.tags.set('hist_total', dpg.add_text("今日: 0"))
             dpg.add_spacer(width=16)
@@ -31,12 +30,10 @@ class HistoryPage:
                            callback=self._export_csv)
             dpg.add_button(label="清空记录", width=100, height=26,
                            callback=self._confirm_clear)
-        dpg.add_separator()
+        dpg.add_spacer(height=10)
         self.tags.set('hist_stats', dpg.add_text("", color=C_TEXT_DIM, wrap=0))
-        dpg.add_separator()
-        self.tags.set('history_table',
-                      dpg.add_input_text(multiline=True, readonly=True,
-                                         width=-1, height=380))
+        dpg.add_spacer(height=6)
+        self.tags.set('history_table', scrollable_text())
         self.refresh()
 
     def refresh(self):
@@ -47,7 +44,7 @@ class HistoryPage:
 
         by_date = get_stats_by_date(days=7)
         dpg.set_value(self.tags.get('hist_stats'),
-                      "近7天: " + "  ".join(f"{s['date'][5:]}✓{s['success']}/✗{s['failed']}"
+                      "近7天: " + "  ".join(f"{s['date'][5:]} √{s['success']}/×{s['failed']}"
                                             for s in reversed(by_date)))
 
         records = get_recent_records(limit=200)
@@ -57,7 +54,7 @@ class HistoryPage:
         lines = []
         for r in reversed(records):
             ts = (r.get('ts') or '')[:19]
-            mark = "✓" if r.get('success') else "✗"
+            mark = "√" if r.get('success') else "×"
             preview = (r.get('message_preview', '') or '')[:50].replace('\n', ' ')
             lines.append(f"{ts}  {mark} {r.get('friend', ''):<10}  "
                          f"{r.get('method', ''):<12}  {r.get('duration_ms', 0)}ms  {preview}")

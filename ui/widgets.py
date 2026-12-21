@@ -8,6 +8,8 @@ from contextlib import contextmanager
 
 import dearpygui.dearpygui as dpg
 
+from ui.fonts import strip_unsupported
+
 
 @contextmanager
 def dpg_locked():
@@ -36,6 +38,90 @@ class TagStore:
         return v is not None and dpg.does_item_exist(v)
 
 
+def content_width() -> int:
+    """视口**配置**宽度（像素）。
+
+    不能用 get_viewport_client_width()：build 阶段窗口还没创建，
+    它返回的是 DPG 默认的 1280，会把页面里所有自适应宽度算小一大截。
+    get_viewport_width() 拿的是 create_viewport 时设定的值，build 阶段即可用。
+    """
+    try:
+        return max(640, dpg.get_viewport_width() - 40)
+    except Exception:
+        return 1200
+
+
+def actual_content_width() -> int:
+    """视口**实际**客户区宽度（跟随用户后续缩放窗口）。"""
+    try:
+        if dpg.is_dearpygui_running():
+            w = dpg.get_viewport_client_width()
+            if w > 0:
+                return max(640, w - 40)
+    except Exception:
+        pass
+    return content_width()
+
+
+def split_width(count: int, gap: int = 14, min_width: int = 200,
+                use_actual: bool = False) -> int:
+    """把内容宽度均分成 count 份。
+
+    DPG 里同一行放多个 width=-1 的 item，ImGui 会让第一个吃满剩余空间，
+    所以并排卡片必须显式算宽度。
+    """
+    total = actual_content_width() if use_actual else content_width()
+    avail = total - gap * (count - 1)
+    return max(min_width, avail // count)
+
+
+def list_templates():
+    """列出 control_images/ 下可用的模板图（相对路径）。
+
+    抖音改版后图标变了，重新截的模板放这里，UI 里就能直接选。
+    """
+    import os
+    from core.config import project_path
+    d = project_path('control_images')
+    if not os.path.isdir(d):
+        return []
+    return sorted(f for f in os.listdir(d)
+                  if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp'))
+                  and not f.startswith('preview_'))
+
+
+def template_path(name: str) -> str:
+    """模板图名 -> 项目相对路径。"""
+    if not name:
+        return ""
+    if name.startswith('control_images/'):
+        return name
+    return f"control_images/{name}"
+
+
+def page_header(title: str, subtitle: str = ""):
+    """统一页面标题：大号强调色标题 + 次要色说明。"""
+    from ui.fonts import bind_to_item
+    from ui.theme import C_AMBER, C_TEXT_DIM
+    item = dpg.add_text(title, color=C_AMBER)
+    bind_to_item(item, 32)
+    if subtitle:
+        dpg.add_text(subtitle, color=C_TEXT_DIM)
+    dpg.add_spacer(height=12)
+
+
+def scrollable_text(height: int = -1, color=None):
+    """可滚动的只读文本区（占满剩余高度）。
+
+    DPG 的 input_text 不支持负高度拉伸，用 child_window + text 代替：
+    child_window 自带滚动条，text 随内容增高。
+    """
+    from ui.theme import C_TEXT_DIM
+    with dpg.child_window(width=-1, height=height, border=True):
+        item = dpg.add_text("", color=color if color is not None else C_TEXT_DIM)
+    return item
+
+
 class GuiLogHandler(logging.Handler):
     """logging -> 界面日志框 + Mini 悬浮窗（线程安全）。"""
 
@@ -50,9 +136,9 @@ class GuiLogHandler(logging.Handler):
         try:
             msg = self.format(record)
             ts = datetime.fromtimestamp(record.created).strftime('%H:%M:%S')
-            prefix = {'ERROR': '✗ ', 'CRITICAL': '✗ ', 'WARNING': '! ',
-                      'DEBUG': '· '}.get(record.levelname, '· ')
-            line = f"{ts} {prefix}{msg}"
+            prefix = {'ERROR': 'ERR ', 'CRITICAL': 'ERR ', 'WARNING': 'WARN ',
+                      'DEBUG': 'DBG '}.get(record.levelname, '')
+            line = f"{ts} {prefix}{strip_unsupported(msg)}"
 
             if self.mini:
                 try:

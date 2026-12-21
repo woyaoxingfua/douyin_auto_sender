@@ -39,7 +39,8 @@ class TestMiniStatusWindow:
         assert mini.restore_requested.is_set() is False
         assert mini.stop_requested.is_set() is False
         assert mini.WIDTH == 260
-        assert mini.HEIGHT == 240
+        # 264 而非 240：240 会把底部按钮栏挤出窗口（点不到"恢复主窗口"）
+        assert mini.HEIGHT == 264
 
     def test_update_status_queued(self, mini):
         mini.update_status(

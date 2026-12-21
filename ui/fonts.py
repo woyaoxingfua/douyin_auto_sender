@@ -1,5 +1,7 @@
 """中文字体加载器：检测系统已安装中文字体，注册到DearPyGui并支持多种字号"""
 import os
+import re
+
 import dearpygui.dearpygui as dpg
 
 
@@ -20,6 +22,22 @@ CANDIDATE_FONTS = [
 ]
 
 
+# 微软雅黑（及同类中文黑体）能渲染的字符范围。
+# 刻意排除：U+2300-23FF 技术符号（⏹）、U+25A0-25FF 几何图形（▶）、
+#           U+2600-27BF 装饰符号（☀ ✓ ✗）以及全部 emoji 区（U+1F000+）——
+#           这些字形缺失时 DPG 会画成 '?'，出现在界面上就是问号。
+_RENDERABLE = re.compile(
+    "[^\u0000-\u007F\u00A0-\u00FF\u2010-\u206F\u2100-\u214F"
+    "\u2190-\u21FF\u2200-\u22FF\u2460-\u24FF\u2500-\u257F"
+    "\u2E80-\u9FFF\uFF00-\uFFEF]"
+)
+
+
+def strip_unsupported(text: str) -> str:
+    """去掉当前字体渲染不出来的字符（emoji 等），避免界面出现问号。"""
+    return _RENDERABLE.sub("", text)
+
+
 def find_chinese_font_path():
     for path, _ in CANDIDATE_FONTS:
         if os.path.exists(path):
@@ -35,12 +53,14 @@ _DEFAULT_FONT = None
 _FONT_PATH = None
 
 
-def setup_chinese_fonts(default_size: int = 16, large_size: int = 28, huge_size: int = 48):
+def setup_chinese_fonts(default_size: int = 16, large_size: int = 28,
+                         huge_size: int = 48, title_size: int = 32):
     """注册中文字体到DPG，返回默认字体句柄。
 
     - default_size: 普通UI文字 (16)
-    - large_size: 标题/区块名 (28)
-    - huge_size: 仪表盘大数字 (48)
+    - large_size: 区块数值 (24)
+    - title_size: 页面标题 (32)
+    - huge_size: 仪表盘大数字 (42)
     """
     global _DEFAULT_FONT, _FONT_PATH
 
@@ -51,7 +71,7 @@ def setup_chinese_fonts(default_size: int = 16, large_size: int = 28, huge_size:
         return None
 
     with dpg.font_registry():
-        for size in (default_size, large_size, huge_size):
+        for size in (default_size, large_size, title_size, huge_size):
             font = dpg.add_font(_FONT_PATH, size)
             _FONT_HANDLES[size] = font
 

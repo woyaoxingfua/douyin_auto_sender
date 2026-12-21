@@ -36,7 +36,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.actions import WindowActions
 from core.page_state import (PageDetector, HOME, MESSAGE_LIST, CHAT_OPEN,
-                             UNKNOWN, _roi_crop, _ocr_blocks, _find_text)
+                             UNKNOWN, ROI_CHAT_INPUT,
+                             _roi_crop, _ocr_blocks, _find_text)
 from core.window_capture import WindowCapture, find_douyin_hwnd
 
 logger = logging.getLogger(__name__)
@@ -148,15 +149,24 @@ class StepOutcome:
 
 def prepare(hwnd: Optional[int] = None, timeout: float = 10.0,
             stop_check: Optional[Callable[[], bool]] = None) -> RunContext:
-    """绑定抖音窗口并构建三件套（capture/detector/actions）。"""
+    """绑定抖音窗口并构建三件套（capture/detector/actions）。
+
+    OCR 引擎按配置选：rapidocr(本地) / baidu(百度云) / none(不用 OCR)。
+    """
     if hwnd:
         cap = WindowCapture(hwnd)
     else:
         cap = WindowCapture.find_douyin(timeout=timeout)
     if cap is None:
         raise StepError(f"未找到抖音窗口（{timeout}s）")
-    from core.ocr import RapidLocalOCR
-    detector = PageDetector(RapidLocalOCR())
+    from core.ocr import create_ocr_engine
+    from core.config import config_store
+    cfg = config_store.get()
+    engine = (cfg.get('ocr_engine') or 'rapidocr').strip().lower()
+    ocr = create_ocr_engine(engine,
+                             cfg.get('ocr_api_key', ''),
+                             cfg.get('ocr_secret_key', ''))
+    detector = PageDetector(ocr)
     actions = WindowActions(cap)
     return RunContext(cap, detector, actions, stop_check=stop_check)
 
@@ -174,14 +184,19 @@ def seq(*steps, label: Optional[str] = None):
 
     管道语义：每步返回值写入 ctx.last 供下一步消费；
     返回 PASSTHROUGH 的"过程性步骤"（如 optional）不覆盖 ctx.last。
+
+    optional 步骤是例外：它失败不中断序列（由 optional 自己吞掉异常），
+    但返回值仍是 falsy，这样它被放进 any_of / repeat_until 时不会短路 ——
+    早期实现失败也返回 truthy 哨兵，会让 any_of 直接判定成功。
     """
     def _seq(ctx: RunContext):
         for step in steps:
             ctx.tick()
             ret = _exec_one(ctx, step)
-            if not ret:
+            optional_step = getattr(step, 'is_optional', False)
+            if not ret and not optional_step:
                 raise StepError(f"seq[{_name_of(step, '?')}] 返回 {ret!r}")
-            if ret is not PASSTHROUGH:
+            if ret and ret is not PASSTHROUGH:
                 ctx.last = ret
         return ctx.last
     _seq.step_label = label or f"seq({len(steps)})"
@@ -266,14 +281,19 @@ def poll_until(step, timeout: float, interval: float = 0.4,
     return _poll
 
 
-def repeat_until(step, condition, max_rounds: int = 10,
+def repeat_until(step, condition=None, max_rounds: int = 10,
                  label: Optional[str] = None):
     """重复组合：执行 step，直到 condition(ctx, ret) 为真或达到上限。
 
     典型用途：向下滚动列表找好友——每轮"截图+OCR找名字"，
     condition 判断"找到了没"，找不到由 step 内部滚动。
     超过 max_rounds 抛 StepError。
+
+    condition 缺省为"step 返回真值"。
     """
+    if condition is None:
+        condition = lambda ctx, ret: bool(ret)
+
     def _repeat(ctx: RunContext):
         last_ret = None
         for i in range(max_rounds):
@@ -295,23 +315,23 @@ PASSTHROUGH = object()
 
 
 def optional(step, label: Optional[str] = None):
-    """可选组合：step 失败视为成功。
+    """可选组合：step 失败视为成功（不中断所在序列）。
 
-    返回 PASSTHROUGH（不污染管道里前一步的业务产出）。
-    典型用途：退出聊天时"已经在列表页"不算失败。
+    失败返回 None（falsy），这样放进 any_of / repeat_until 时不会短路；
+    成功则返回 step 的产出。放进 seq 中时失败不中断序列，且不会覆盖
+    ctx.last（由 is_optional 标记告知 seq）。
     """
     def _opt(ctx: RunContext):
         ctx.tick()
         try:
             ret = _exec_one(ctx, step)
-            if ret:
-                return ret
+            return ret if ret else None
         except StopRequested:
             raise
         except Exception:
-            pass
-        return PASSTHROUGH
+            return None
     _opt.step_label = label or f"optional({_name_of(step, '?')})"
+    _opt.is_optional = True
     return _opt
 
 
@@ -343,11 +363,14 @@ def run(step, ctx: RunContext, record: Optional[List[Dict]] = None) -> StepOutco
     start = time.time()
     try:
         ret = _exec_one(ctx, step)
-        ok = ret is PASSTHROUGH or bool(ret)
+        # optional 失败（返回 None）不算失败 —— "这一步做不做都行"。
+        # 但它在 any_of / repeat_until 里必须保持 falsy，不能短路后续分支。
+        ok = (ret is PASSTHROUGH or bool(ret)
+              or (ret is None and getattr(step, 'is_optional', False)))
         outcome = StepOutcome(ok, steps_log, ret,
                               None if ok else f"流程返回 falsy: {ret!r}")
     except StopRequested:
-        logger.info("⏹ 流程被外部停止")
+        logger.info("[STOP] 流程被外部停止")
         outcome = StepOutcome(False, steps_log, None, "stopped")
     except StepError as e:
         outcome = StepOutcome(False, steps_log, None, str(e))
@@ -412,7 +435,8 @@ def anchor(key: str) -> Callable[[RunContext], Tuple[int, int]]:
     return _anchor
 
 
-def find_text_in_roi(text: str, roi) -> Callable[[RunContext], Tuple[int, int]]:
+def find_text_in_roi(text: str, roi, exact: bool = False) \
+        -> Callable[[RunContext], Tuple[int, int]]:
     """在窗口相对 ROI 内 OCR 找文字，返回窗口坐标（找不到返回 None）。"""
     def _find(ctx: RunContext):
         img = ctx.snapshot()
@@ -421,7 +445,7 @@ def find_text_in_roi(text: str, roi) -> Callable[[RunContext], Tuple[int, int]]:
         W, H = img.size
         sub = _roi_crop(img, roi)
         blocks = _ocr_blocks(sub, ctx.detector.ocr)
-        hit = _find_text(blocks, text)
+        hit = _find_text(blocks, text, exact=exact)
         if not hit:
             return None
         return (int(roi[0] * W + hit[0]), int(roi[1] * H + hit[1]))
@@ -448,10 +472,15 @@ def click(point: Optional[Tuple[int, int]] = None, anchor_key: Optional[str] = N
     return _click
 
 
-def click_text(text: str, roi=None) -> Callable[[RunContext], bool]:
-    """找到文字并点击（find + click 的便利组合）。"""
+def click_text(text: str, roi=None, exact: bool = False) -> Callable[[RunContext], bool]:
+    """找到文字并点击（find + click 的便利组合）。
+
+    exact=True 要求 OCR 块与文字完全相等 —— 发送按钮是「发送」，
+    而输入框占位提示是「发送消息」，子串匹配会点错地方。
+    """
     def _click_text(ctx: RunContext):
-        finder = find_text_in_roi(text, roi) if roi else find_text_on_window(text)
+        finder = find_text_in_roi(text, roi, exact=exact) if roi \
+            else find_text_on_window(text, exact=exact)
         pt = finder(ctx)
         if not pt:
             return False
@@ -463,14 +492,15 @@ def click_text(text: str, roi=None) -> Callable[[RunContext], bool]:
     return _click_text
 
 
-def find_text_on_window(text: str) -> Callable[[RunContext], Tuple[int, int]]:
+def find_text_on_window(text: str, exact: bool = False) \
+        -> Callable[[RunContext], Tuple[int, int]]:
     """整窗 OCR 找文字，返回窗口坐标。"""
     def _find_full(ctx: RunContext):
         img = ctx.snapshot()
         if img is None:
             return None
         blocks = _ocr_blocks(img, ctx.detector.ocr)
-        hit = _find_text(blocks, text)
+        hit = _find_text(blocks, text, exact=exact)
         return tuple(hit) if hit else None
     _find_full.step_label = f"find_text_on_window({text!r})"
     return _find_full
@@ -487,7 +517,12 @@ def press_key(key: str) -> Callable[[RunContext], bool]:
 
 
 def paste_text(point: Tuple[float, float], text: str) -> Callable[[RunContext], bool]:
-    """点输入区（窗口比例点）+ 粘贴文本（带剪贴板验证）。"""
+    """点输入区（窗口比例点）+ 粘贴文本，并用 OCR 验证消息真的进了输入框。
+
+    剪贴板验证没有意义（刚写进去的内容必然还在），真正的证据是
+    输入区里能 OCR 到消息文本。验证失败只记警告，不直接判失败 ——
+    后续「发送」找不到按钮时自然会暴露问题。
+    """
     def _paste(ctx: RunContext):
         rect = ctx.capture.rect
         if not rect:
@@ -495,9 +530,25 @@ def paste_text(point: Tuple[float, float], text: str) -> Callable[[RunContext], 
         ix = int(point[0] * rect[2])
         iy = int(point[1] * rect[3])
         ok = ctx.actions.paste_text(ix, iy, text)
-        if ok:
-            ctx.invalidate()
-        return ok
+        if not ok:
+            return False
+        ctx.invalidate()
+        head = (text or '').strip()[:8]
+        if head:
+            deadline = time.time() + 2.5
+            while time.time() < deadline:
+                img = ctx.snapshot()
+                if img is not None:
+                    blocks = _ocr_blocks(_roi_crop(img, ROI_CHAT_INPUT),
+                                          ctx.detector.ocr)
+                    joined = ' '.join(t for t, _ in blocks)
+                    if head in joined:
+                        ctx.invalidate()
+                        return True
+                time.sleep(0.4)
+                ctx.invalidate()
+            logger.warning("粘贴后未在输入区 OCR 到消息文本")
+        return True
     _paste.step_label = f"paste_text({len(text)}字)"
     return _paste
 

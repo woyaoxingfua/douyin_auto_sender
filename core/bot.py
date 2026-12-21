@@ -1,25 +1,24 @@
 # -*- coding: utf-8 -*-
-"""v7.1 自动化流程：原子步骤组合（用法直观到像写菜谱）。
+"""v7.1 自动化流程：**原子组合**（流程即代码）。
 
-整个"给一个好友发消息"的流程 = 一份步骤清单，每行一个意图：
+这个文件只做一件事：把 core/atoms.py 里的业务原子拼成流程。
+识别细节（找哪个字、匹配哪张图、点在哪个比例坐标）全部下沉到原子内部，
+并由 config.json 的 targets 段配置 —— 抖音改版时改配置，不改这里。
+
+给一个好友发消息 = 一串原子：
 
     seq(
-        ensure_window(),                       # 绑定抖音窗口
-        any_of(                                # 进消息列表：
-            ensure_state(MESSAGE_LIST),        #   已在列表页 -> 直接过
-            seq(ensure_state(HOME),            #   或：从首页点消息入口
-                click(anchor_key='sixin_entry')),
-        ),
-        find_friend(name),                     # 滚动查找好友并点开聊天
-        poll_until(ensure_state(CHAT_OPEN), timeout=6),   # 确认真的进聊天了
-        paste_text(INPUT_POINT, message),      # 粘贴消息
-        recover(                               # 发送（失败则 Esc 收尾）：
-            any_of(click_text('发送', roi=SEND_ROI), press_key('enter')),
-            via=press_key('esc'),
-        ),
-        optional(seq(ensure_state(CHAT_OPEN),  # 退出聊天（已在列表页则跳过）
-                     click(anchor_key='chat_exit'))),
+        goto_message_list(),           # 进消息列表（未知页面自动 ESC 退回）
+        open_conversation(name),       # 在会话列表里找好友并点开
+        poll_until(ensure_state(CHAT_OPEN)),   # 确认私信面板真的展开了
+        paste_message(message),        # 点输入框 + 粘贴
+        press_send(),                  # 点发送（回车兜底）
+        verify_input_cleared(message), # 校验输入框清空 = 真的发出去了
+        close_conversation(),          # 关闭面板（点 × 或 ESC）
     )
+
+想改成「先搜索好友再发」、或者「发完不关面板」，改这里的组合即可，
+原子本身不用动。
 
 入口：
   python -m core.bot --friend 王佳豪    # 单好友
@@ -31,29 +30,35 @@ import logging
 import time
 from typing import Callable, Dict, Optional
 
-from core.page_state import HOME, MESSAGE_LIST, CHAT_OPEN
-from core.steps import (RunContext, StepOutcome, prepare, run, seq, any_of,
-                         recover, poll_until, repeat_until, optional, wait,
-                         ensure_state, anchor, find_text_in_roi, click,
-                         click_text, press_key, paste_text, scroll_at,
-                         scroll_list_top, snap, detect, StopRequested)
+from core.atoms import (any_friend_visible, click_at, click_last, click_target,
+                        escape_back, find_avatar, find_target, find_template,
+                        find_text, focus_window, input_cleared, is_not_state,
+                        is_state, paste_at, press_key, probe_head,
+                        probe_text_visible, scroll_by, scroll_to_top,
+                        target_exists, target_roi, target_spec, wait)
+from core.page_state import CHAT_OPEN, HOME, MESSAGE_LIST, ROI_CHAT_INPUT
+from core.steps import (RunContext, StepOutcome, StepError, prepare, run, seq,
+                         any_of, recover, poll_until, repeat_until, optional,
+                         wait as wait_step, ensure_state, anchor,
+                         find_text_in_roi, click, click_text, paste_text,
+                         scroll_at, scroll_list_top, snap, detect,
+                         StopRequested)
 from core.window_capture import move_window_to_secondary_screen
 from services.send_log import log_send
 
 logger = logging.getLogger(__name__)
 
-# 窗口相对 ROI / 比例点（与 v7 相同的实测校准值）
-FRIEND_LIST_ROI = (0.63, 0.05, 0.35, 0.93)   # 消息页右侧会话列表
-SEND_ROI = (0.60, 0.80, 0.38, 0.18)           # 聊天窗底部发送区
-INPUT_POINT = (0.72, 0.88)                    # 聊天输入区（窗口比例点）
+# 兼容旧引用：实际取值以 config.json 的 targets 段为准
+FRIEND_LIST_ROI = target_roi('friend_list', (0.63, 0.05, 0.35, 0.93))
+SEND_ROI = target_roi('send_button', (0.60, 0.80, 0.38, 0.18))
+INPUT_POINT = (0.72, 0.88)   # 聊天输入区（窗口比例点）
 
 
 # ─── 窗口绑定原子（补在 steps 之上，属于业务层） ───
 
 def ensure_window(timeout: float = 10.0) -> Callable:
-    """绑定抖音窗口三件套（capture/detector/actions 注入 ctx）。"""
+    """原子：校验抖音窗口仍然有效。"""
     def _ensure(ctx: RunContext):
-        # ctx 由 run_flow 创建时已绑定窗口；这里校验窗口仍然有效
         if not ctx.capture.is_ready():
             return None
         return True
@@ -61,88 +66,178 @@ def ensure_window(timeout: float = 10.0) -> Callable:
     return _ensure
 
 
-# ─── 复合业务步骤（也是普通步骤，可再被组合） ───
+# ══════════════════════════════════════════════════════════════════════
+#  流程 = 最小原子的排列组合
+#
+#  下面每个 flow_* 都是一段「原子的排列组合」，不含任何逻辑分支：
+#  所有判断都写在 any_of / seq / repeat_until 的结构里，失败与降级
+#  路径一眼可见。组合器（seq / any_of / repeat_until / optional / until）
+#  让同一批原子能拼出不同的流程 —— 想改成"先搜索好友再发"，
+#  换一个组合即可，原子本身不动。
+# ══════════════════════════════════════════════════════════════════════
 
-def enter_message_list() -> Callable:
-    """进入消息列表页：已在则直接过；在首页则点消息入口。"""
+def flow_enter_message_list() -> Callable:
+    """组合：进消息列表页。
+
+    这里**不**断言页面状态 —— 消息面板的标题 OCR 在不同裁剪下读法不稳
+    （「消息(99+)」会读成 '消息' + '99+'），而 '99+' 在首页/视频页右上角
+    也有，用它当判据会把视频页误判成列表页，流程就会跳过「点消息入口」
+    直接在视频页里找好友，必然找不到。
+
+    改用最可靠的信号：**好友列表里能不能看到已知好友**。
+    面板开着的时候名单就在那儿，看不到就是没开，点一下入口即可。
+    """
     return any_of(
-        ensure_state(MESSAGE_LIST, "已在消息列表"),
-        seq(ensure_state(HOME, "从首页进入"),
-            click(anchor_key='sixin_entry')),
+        seq(any_friend_visible(roi=FRIEND_LIST_ROI), label="面板已开"),
+        seq(click_target('message_entry'), wait(2.0)),
+        seq(escape_back(), wait(1.2),
+            click_target('message_entry'), wait(2.0)),
         label="enter_message_list",
     )
 
 
-def find_friend(name: str, max_rounds: int = 12) -> Callable:
-    """在消息列表里找到好友并点开聊天。
+def flow_open_conversation(name: str, avatar_text: str = "",
+                           avatar_image: str = "",
+                           max_rounds: int = 12) -> Callable:
+    """组合：在会话列表里找到好友并点开。
 
-    repeat_until 语义：每轮 = 截图 + 列表 ROI 找名字；找到即点击并返回坐标；
-    找不到 = 向下滚一屏进入下一轮；超过 max_rounds 判失败。
+    识别方式任选其一（命中任一即算找到）：
+      OCR 文字    : 好友的识别文字 avatar_text（为空则用昵称 name）
+      头像模板图  : avatar_image 指定的会话条目模板图
+
+    每轮：先找名字 -> 找到了就点；没找到就往下滚一屏。
+    往下滚完还没找到 -> 滚回列表顶部再来一轮
+    （原 v7 设计里的"滚回顶部重找"恢复链，v7.1 重写时丢了）。
+
+    纯组合器表达，没有任何隐藏的 if/else。
     """
-    def _one_round(ctx: RunContext):
-        img = ctx.snapshot()   # 走缓存：同一画面多原子不重复截图
-        if img is None:
-            return None
-        from core.page_state import _roi_crop, _ocr_blocks, _find_text
-        W, H = img.size
-        sub = _roi_crop(img, FRIEND_LIST_ROI)
-        blocks = _ocr_blocks(sub, ctx.detector.ocr)
-        hit = _find_text(blocks, name)
-        if hit:
-            win_pt = (int(FRIEND_LIST_ROI[0] * W + hit[0]),
-                      int(FRIEND_LIST_ROI[1] * H + hit[1]))
-            ctx.actions.click(win_pt[0], win_pt[1])
-            ctx.invalidate()   # 点开聊天 -> 画面变了
-            return win_pt
-        # 本轮没找到：向下滚一屏，下一轮重找（滚动也改变画面）
-        rect = ctx.capture.rect
-        cx = int((FRIEND_LIST_ROI[0] + FRIEND_LIST_ROI[2] / 2) * rect[2])
-        cy = int((FRIEND_LIST_ROI[1] + FRIEND_LIST_ROI[3] / 2) * rect[3])
-        ctx.actions.scroll(cx, cy, -5)
-        ctx.invalidate()
-        return None
+    def _round():
+        branches = []
+        for text in (avatar_text, name):
+            if text:
+                branches.append(
+                    seq(find_text(text, roi=FRIEND_LIST_ROI, out_key='_hit'),
+                        click_last()))
+        if avatar_image:
+            # 头像模板图兜底：昵称被备注覆盖 / OCR 认不出时用
+            branches.append(
+                seq(find_avatar(avatar_image, roi=FRIEND_LIST_ROI,
+                                out_key='_hit'),
+                    click_last()))
+        branches.append(scroll_by(-5, roi=FRIEND_LIST_ROI))
+        return any_of(*branches, label="friend_round")
 
-    _one_round.step_label = f"find_friend_round({name})"
-    return repeat_until(_one_round,
-                        lambda ctx, ret: bool(ret),
-                        max_rounds=max_rounds,
-                        label=f"find_friend({name})")
+    def _found(ctx, ret):
+        # 找到的标志由 find_text / find_avatar 的 out_key 写入
+        return bool(ctx.data.get('_hit'))
+
+    return any_of(
+        repeat_until(_round(), condition=_found, max_rounds=max_rounds),
+        seq(scroll_to_top(FRIEND_LIST_ROI), wait(0.8),
+            repeat_until(_round(), condition=_found, max_rounds=max_rounds)),
+        label=f"open_conversation({name})",
+    )
+
+
+def flow_paste_and_send(message: str) -> Callable:
+    """组合：粘贴消息 + 点发送。
+
+    发送按钮用配置里的降级链定位（文字「发送」-> 模板图 -> 坐标）；
+    找不到就按回车。
+
+    粘贴后显式校验"消息真的进了输入框" —— 粘贴失败时占位提示不会消失，
+    也就不会出现发送按钮，不校验的话会一路错到点发送那步才暴露。
+    """
+    return seq(
+        wait(1.5),                 # 等私信面板加载出来
+        paste_at(message, point=INPUT_POINT),
+        optional(poll_until(
+            probe_text_visible(probe_head(message), roi=ROI_CHAT_INPUT),
+            timeout=3)),
+        any_of(
+            click_target('send_button'),
+            press_key('enter'),
+            label="send",
+        ),
+        label="paste_and_send",
+    )
+
+
+def flow_close_conversation() -> Callable:
+    """组合：关闭私信面板（点右上角 ×，点不到就 ESC）。"""
+    return any_of(
+        click_target('close_panel'),
+        escape_back(),
+        label="close_conversation",
+    )
+
+
+def flow_send_to_friend(name: str, message: str, avatar_text: str = "",
+                        avatar_image: str = "") -> Callable:
+    """组合：给一个好友发一条消息（完整流程）。"""
+    return seq(
+        ensure_window(),
+
+        # ① 私信面板开着的话先关掉 —— 否则"找好友"会点到面板内部
+        optional(seq(is_state(CHAT_OPEN), click_target('close_panel'))),
+
+        # ② 进消息列表页
+        flow_enter_message_list(),
+
+        # ③ 在会话列表里找到这个好友并点开（OCR 文字 / 头像模板图）
+        flow_open_conversation(name, avatar_text=avatar_text,
+                               avatar_image=avatar_image),
+
+        # ④ 粘贴 + 发送
+        # 这里**不**等 CHAT_OPEN 状态：那个判定靠「退出会话」/「发送消息」
+        # 占位提示，抖音 PC 私信面板的文字不稳定，判不出来就卡死。
+        # 点开好友后直接粘贴 —— 粘贴不上会自然失败，不会误发。
+        flow_paste_and_send(message),
+
+        # ⑥ 校验输入框已清空（= 消息确实发出去了）；不确认不算失败，
+        #    但结论会写进发送记录
+        optional(poll_until(input_cleared(message), timeout=3)),
+
+        # ⑦ 收尾：关掉面板
+        optional(flow_close_conversation()),
+        label=f"send_to({name})",
+    )
+
+
+def flow_probe() -> Callable:
+    """组合：零动作探针（只截图 + 识别状态）。"""
+    return seq(
+        ensure_window(),
+        detect(),
+        label="probe",
+    )
+
+
+# ─── 兼容层：旧函数名 -> 新组合 ───
+
+def enter_message_list() -> Callable:
+    """进入消息列表页。"""
+    return flow_enter_message_list()
+
+
+def find_friend(name: str, max_rounds: int = 12) -> Callable:
+    """在会话列表里找到好友并点开。"""
+    return flow_open_conversation(name, max_rounds=max_rounds)
 
 
 def send_message(message: str) -> Callable:
-    """粘贴 + 发送（发送失败按 Esc 收尾，不留悬空会话）。"""
-    return seq(
-        paste_text(INPUT_POINT, message),
-        recover(
-            any_of(click_text("发送", roi=SEND_ROI), press_key("enter")),
-            via=press_key("esc"),
-            label="send_with_fallback",
-        ),
-        label="send_message",
-    )
+    """粘贴 + 发送。"""
+    return flow_paste_and_send(message)
+
+
+def verify_sent(message: str) -> Callable:
+    """校验消息确实发出去了。"""
+    return input_cleared(message)
 
 
 def exit_chat() -> Callable:
-    """退出聊天：点退出按钮；已在列表页（聊天自动关了）不算失败。"""
-    return optional(
-        seq(ensure_state(CHAT_OPEN, "退出前确认还在聊天页"),
-            click(anchor_key='chat_exit')),
-        label="exit_chat",
-    )
-
-
-def flow_send_to_friend(name: str, message: str) -> Callable:
-    """完整流程：进列表 -> 找好友 -> 粘贴发送 -> 退出。"""
-    return seq(
-        ensure_window(),
-        enter_message_list(),
-        find_friend(name),
-        poll_until(ensure_state(CHAT_OPEN, "点开好友后应进入聊天"), timeout=6),
-        send_message(message),
-        optional(poll_until(ensure_state(MESSAGE_LIST, "发送后回列表"), timeout=4)),
-        exit_chat(),
-        label=f"send_to({name})",
-    )
+    """关闭私信面板。"""
+    return flow_close_conversation()
 
 
 # ─── 流程运行 ───
@@ -151,10 +246,10 @@ def run_flow(flow: Callable, ctx: RunContext) -> StepOutcome:
     """执行流程并输出步骤账本。"""
     outcome = run(flow, ctx)
     for entry in outcome.steps:
-        mark = "✓" if entry.get("ok") else "✗"
+        mark = "√" if entry.get("ok") else "×"
         logger.info(f"  {mark} {entry.get('step')} ({entry.get('ms')}ms)")
     if outcome.error == "stopped":
-        logger.info("⏹ 流程被用户停止")
+        logger.info("[STOP] 流程被用户停止")
     elif not outcome.ok:
         logger.error(f"流程失败: {outcome.error}")
     return outcome
@@ -164,18 +259,28 @@ def send_to_friend(ctx: RunContext, friend: Dict, message: str) -> Dict:
     """单个好友的完整发送 + 留痕。"""
     name = friend.get('nickname', '?')
     start = time.time()
-    outcome = run_flow(flow_send_to_friend(name, message), ctx)
+    outcome = run_flow(
+        flow_send_to_friend(name, message,
+                            friend.get('avatar_text', ''),
+                            friend.get('avatar_image', '')),
+        ctx)
     duration_ms = int((time.time() - start) * 1000)
+    # 发送是否得到确认（输入框清空 = 真的发出去了）。
+    # 老实现没有这一项，"点了发送按钮"就被当成发送成功。
+    verified = bool(ctx.data.get('sent_verified'))
     result = {
         "friend": name,
         "success": outcome.ok,
+        "verified": verified,
         "stopped": outcome.error == "stopped",
         "steps": outcome.steps,
         "duration_ms": duration_ms,
     }
-    log_send(friend=name, success=outcome.ok, method="v7.1-steps",
+    log_send(friend=name, success=outcome.ok and verified,
+             method="v7.1-atoms",
              message=message, duration_ms=duration_ms)
-    logger.info(f"{'✅' if outcome.ok else '❌'} {name} ({duration_ms}ms)")
+    logger.info(f"{'[OK]' if outcome.ok else '[FAIL]'} {name} "
+                f"({duration_ms}ms, 已确认发送={verified})")
     return result
 
 
@@ -233,7 +338,7 @@ def main():
     try:
         ctx = prepare()
     except Exception as e:
-        logging.error(f"❌ {e}，请先打开抖音 PC 客户端（窗口可见）")
+        logging.error(f"[FAIL] {e}，请先打开抖音 PC 客户端（窗口可见）")
         return
 
     if args.to_secondary:
@@ -248,14 +353,14 @@ def main():
     if args.friend:
         friends = [f for f in friends if f.get('nickname') == args.friend]
         if not friends:
-            logging.error(f"❌ 配置中找不到好友: {args.friend}")
+            logging.error(f"[FAIL] 配置中找不到好友: {args.friend}")
             return
     if not friends:
-        logging.error("❌ 好友列表为空")
+        logging.error("[FAIL] 好友列表为空")
         return
 
     logging.info(f"待发送好友: {len(friends)} 人, 截图模式: {ctx.capture.capture_mode}")
-    logging.info("⏳ 3 秒后开始（请勿移动鼠标，甩到左上角可紧急停止）...")
+    logging.info("[WAIT] 3 秒后开始（请勿移动鼠标，甩到左上角可紧急停止）...")
     time.sleep(3)
 
     results = []
@@ -267,15 +372,17 @@ def main():
         try:
             results.append(send_to_friend(ctx, friend, message))
         except StopRequested:
-            logging.info("⏹ 收到停止请求，结束本次任务")
+            logging.info("[STOP] 收到停止请求，结束本次任务")
             break
         if results and results[-1].get("stopped"):
             break
 
     ok = sum(1 for r in results if r["success"])
-    logging.info(f"🎉 完成: 成功 {ok}/{len(results)}")
+    verified = sum(1 for r in results if r.get("verified"))
+    logging.info(f"[DONE] 完成: 成功 {ok}/{len(results)} (其中 {verified} 条确认送达)")
     for r in results:
-        logging.info(f"  {'✓' if r['success'] else '✗'} {r['friend']} ({r['duration_ms']}ms)")
+        mark = "√" if r['success'] else "×"
+        logging.info(f"  {mark} {r['friend']} ({r['duration_ms']}ms)")
 
 
 if __name__ == "__main__":

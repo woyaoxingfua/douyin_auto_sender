@@ -79,8 +79,14 @@ def create_default_friend_template(nickname: str = "示例好友",
         "location_id": location_id,
         # 保留旧版 city 字段，兼容旧分支读取
         "city": location_id,
+        # 好友识别方式（命中任一即算找到）：
+        #   avatar_text  : OCR 文字（私信列表里显示的名字）
+        #   avatar_image : 头像/会话条目的模板图（control_images/ 下）
+        "avatar_text": nickname,
         "avatar_image": "",
-        "avatar_text": "",
+        "avatar_roi": None,
+        # 该好友单独的识别模式，空 = 跟随全局
+        "recognize_mode": "",
     }
 
 
@@ -180,6 +186,11 @@ class ConfigStore:
         "use_local_ocr": True,
         "ocr_api_key": "",
         "ocr_secret_key": "",
+        # 识别引擎：rapidocr(本地) / baidu(百度云) / none(不用 OCR，只图像匹配)
+        "ocr_engine": "rapidocr",
+        # 全局识别模式：auto / ocr / image / both（图像优先）
+        # 单个目标可以在 targets.<目标>.mode 里覆盖
+        "recognition_mode": "auto",
         "enter_private_msg_mode": "auto",
         "scroll_amount": -3,
         "send_button_mode": "image",
@@ -200,6 +211,47 @@ class ConfigStore:
             "ocr_text_exit": "退出会话",
         },
         "friends": [],
+
+        # ─── 定位目标（可插拔识别策略）───
+        # 抖音改版频繁，所以每个目标都声明一串候选识别方式，
+        # 按顺序降级：文字 -> 模板图 -> 状态锚点 -> 比例坐标。
+        # 改版时优先改这里，不用动代码。
+        "targets": {
+            # 右上角的消息面板入口
+            "message_entry": {
+                "text": ["消息", "私信"],
+                "templates": ["control_images/douyin_sixin.png"],
+                "anchor": "sixin_entry",
+                "point": [0.797, 0.053],
+                "roi": [0.60, 0.00, 0.40, 0.09],
+            },
+            # 聊天输入区右侧的发送按钮
+            # （exact=True：按钮是「发送」，输入框占位提示是「发送消息」，
+            #   子串匹配会点错地方）
+            "send_button": {
+                "text": ["发送"],
+                "templates": ["control_images/douyin_send_button.png"],
+                "roi": [0.60, 0.80, 0.38, 0.18],
+                "exact": True,
+                "threshold": 0.8,
+            },
+            # 私信面板右上角的关闭按钮
+            "close_panel": {
+                "text": ["×", "✕"],
+                "roi": [0.62, 0.04, 0.36, 0.12],
+                "exact": True,
+            },
+            # 聊天输入框（纯坐标，没有可识别的文字）
+            "chat_input": {
+                "point": [0.72, 0.88],
+                "roi": [0.60, 0.80, 0.38, 0.18],
+            },
+            # 会话/好友列表区域。ROI 必须用实测能读出好友名的这一块：
+            # 裁窄成右侧窄条时 OCR 会漏掉昵称（同一张图、换裁剪就读不到了）。
+            "friend_list": {
+                "roi": [0.30, 0.03, 0.70, 0.97],
+            },
+        },
     }
 
     def __new__(cls):

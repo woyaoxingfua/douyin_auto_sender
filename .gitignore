@@ -18,7 +18,10 @@ messages.json
 
 # Runtime debug artifacts (screenshots saved during runs)
 last_*.png
+probe_capture_*.png
 control_images/preview_*.png
+_dbg.png
+*.dbg.png
 
 # Other tooling
 .mimocode/

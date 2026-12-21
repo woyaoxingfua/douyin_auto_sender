@@ -86,7 +86,7 @@ class Scheduler:
                 if (self.enabled and now.strftime('%H:%M') == self.time_str
                         and self._last_fire_date != today):
                     self._last_fire_date = today
-                    logger.info(f"⏰ 到达调度时间 {self.time_str}，触发任务")
+                    logger.info(f"[SCHED] 到达调度时间 {self.time_str}，触发任务")
                     if self.on_fire:
                         try:
                             self.on_fire()

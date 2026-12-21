@@ -243,6 +243,27 @@ class BaiduOCR:
         return None
 
 
+class NullOCR:
+    """禁用 OCR 时的空实现。
+
+    配置里选「不用OCR(仅图像匹配)」就用它 —— 所有文字查找都返回空，
+    定位只能靠图片模板和坐标兜底。
+    """
+
+    def recognize_text(self, image_input, region=None) -> List[str]:
+        return []
+
+    def recognize_text_with_bbox(self, image_input, region=None) -> List[Dict]:
+        return []
+
+    def find_text_on_screen(self, screenshot, target_text, region=None,
+                            confidence_threshold=0.6):
+        return None
+
+    def find_all_text_on_screen(self, screenshot, region=None) -> List[Dict]:
+        return []
+
+
 def create_ocr_engine(
     ocr_provider: str = "local",
     baidu_api_key: str = "",
@@ -251,24 +272,32 @@ def create_ocr_engine(
     """工厂函数，创建OCR引擎实例
 
     Args:
-        ocr_provider: OCR提供商，"local" 或 "baidu"
+        ocr_provider: OCR提供商。
+            "local" / "rapidocr" -> 本地 RapidOCR（默认）
+            "baidu"               -> 百度云OCR
+            "none"                -> 禁用OCR，只用图像匹配
         baidu_api_key: 百度OCR API Key
         baidu_secret_key: 百度OCR Secret Key
 
     Returns:
         OCR引擎实例
     """
-    if ocr_provider == "local":
+    provider = (ocr_provider or "local").strip().lower()
+    if provider in ("local", "rapidocr", "onnx"):
         try:
             return RapidLocalOCR()
         except Exception as e:
             logger.warning(f"本地OCR初始化失败: {e}，尝试百度OCR...")
             if baidu_api_key and baidu_secret_key:
                 return BaiduOCR(baidu_api_key, baidu_secret_key)
-            raise
-    elif ocr_provider == "baidu":
+            logger.warning("百度OCR不可用，OCR整体禁用（仅图像匹配）")
+            return NullOCR()
+    elif provider == "baidu":
         if not (baidu_api_key and baidu_secret_key):
             raise ValueError("百度OCR需要提供api_key和secret_key")
         return BaiduOCR(baidu_api_key, baidu_secret_key)
+    elif provider == "none":
+        logger.info("OCR 已按配置禁用（仅图像匹配）")
+        return NullOCR()
     else:
         raise ValueError(f"不支持的OCR提供商: {ocr_provider}")

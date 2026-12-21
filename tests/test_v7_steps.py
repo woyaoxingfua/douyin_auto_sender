@@ -93,6 +93,11 @@ class FakeActions:
         self.hotkeys = []
         self.scrolled = []
         self.pasted = []
+        self.focused = 0
+
+    def focus(self):
+        self.focused += 1
+        return True
 
     def click(self, x, y, pause=0.0):
         sx, sy = self.cap.to_screen(x, y)
@@ -331,8 +336,10 @@ def test_click_text_uses_roi_offset():
     out = run(click_text("王佳豪", roi=FRIEND_LIST_ROI), ctx)
     assert out.ok
     sx, sy = ctx.actions.clicks[0]
-    # 窗口坐标 = ROI偏移(1089,49) + 子图(300,250) -> (1389,299)；屏幕 = +100,+50
-    assert (sx, sy) == (1489, 349)
+    # 窗口坐标 = ROI偏移 + 子图(300,250)；屏幕再 +100,+50
+    exp_x = 100 + int(FRIEND_LIST_ROI[0] * 1730) + 300
+    exp_y = 50 + int(FRIEND_LIST_ROI[1] * 997) + 250
+    assert (sx, sy) == (exp_x, exp_y)
 
 
 def test_paste_text_point_scaling():
@@ -354,15 +361,19 @@ def test_press_key_step():
 # ─── 业务复合步骤 ───
 
 def test_enter_message_list_already_there():
-    ctx = make_ctx(BLANK, [(MESSAGE_LIST, {"search_box": (900, 120)})])
+    """面板已开（好友名字可见）时不该再点消息入口。"""
+    ocr = [[{"words": "王佳豪", "center": (300, 250)}]]
+    ctx = make_ctx(BLANK, [(MESSAGE_LIST, {})], ocr_scripts=ocr)
     out = run(enter_message_list(), ctx)
     assert out.ok
-    assert ctx.actions.clicks == []      # 已在列表，不应点击
+    assert ctx.actions.clicks == []      # 面板已开，不应再点
 
 
 def test_enter_message_list_from_home():
+    """好友不可见 = 面板没开 -> 点消息入口。"""
     ctx = make_ctx(BLANK, [(HOME, {"sixin_entry": (800, 40)}),
-                           (MESSAGE_LIST, {"search_box": (900, 120)})])
+                           (MESSAGE_LIST, {"search_box": (900, 120)})],
+                   ocr_scripts=[[]])
     out = run(enter_message_list(), ctx)
     assert out.ok
     assert ctx.actions.clicks == [(900, 90)]   # 点了消息入口
@@ -396,43 +407,54 @@ def test_send_message_esc_on_failure():
 
 
 def test_full_flow_end_to_end():
-    """完整发送流程端到端：状态推进 + OCR 脚本 + 动作记录逐点断言。"""
+    """完整发送流程端到端：状态推进 + OCR 脚本 + 动作记录逐点断言。
+
+    OCR 脚本顺序对应原子调用序列：
+      1 面板是否已开(好友可见)  2 会话列表命中好友  3 粘贴后输入区校验
+      4 发送按钮                5 发送后输入框清空    6 关闭按钮
+    """
     ocr_scripts = [
-        [{"words": "王佳豪", "center": (300, 250)}],   # find_friend 命中（单块）
-        [{"words": "发送", "center": (150, 60)}],     # send 的 click_text 命中（单块）
+        [{"words": "王佳豪", "center": (300, 250)}],   # 面板已开（好友可见）
+        [{"words": "王佳豪", "center": (300, 250)}],   # 会话列表命中好友
+        [{"words": "早上好", "center": (100, 30)}],    # 粘贴后输入区校验
+        [{"words": "发送", "center": (150, 60)}],      # 发送按钮
+        [{"words": "发送消息", "center": (150, 60)}],  # 发送后输入框已清空
+        [{"words": "×", "center": (600, 60)}],         # 私信面板关闭按钮
     ]
-    # FakeOcr 脚本项 = 一次识别调用返回的块列表，上面已是正确形态
     states = [
-        (HOME, {"sixin_entry": (800, 40)}),            # enter_list: 首页
-        (MESSAGE_LIST, {"search_box": (900, 120)}),    # find_friend 状态检查
-        (CHAT_OPEN, {"chat_exit": (1500, 90)}),        # poll_until CHAT_OPEN
-        (CHAT_OPEN, {"chat_exit": (1500, 90)}),        # paste/send 期间
-        (CHAT_OPEN, {"chat_exit": (1500, 90)}),       # exit_chat 确认
-        (MESSAGE_LIST, {"search_box": (900, 120)}),    # 退出后回列表
+        (MESSAGE_LIST, {"search_box": (900, 120)}),
+        (CHAT_OPEN, {"chat_exit": (1500, 90)}),
     ]
     ctx = make_ctx(BLANK, states, ocr_scripts=ocr_scripts)
     out = run(flow_send_to_friend("王佳豪", "早上好！"), ctx)
 
     assert out.ok, f"流程失败: {out.error}"
     clicks = ctx.actions.clicks
-    # 1) 消息入口 (100+800, 50+40)
-    assert (900, 90) in clicks
-    # 2) 好友 (100+1089+300, 50+49+250)
-    assert (1489, 349) in clicks
-    # 3) 发送按钮 (100+1038+150, 50+797+60)
+    # 1) 好友：friend_list ROI 内 (300,250)
+    assert (100 + int(FRIEND_LIST_ROI[0] * 1730) + 300,
+            50 + int(FRIEND_LIST_ROI[1] * 997) + 250) in clicks
+    # 2) 发送按钮：send_button ROI(0.60,0.80,0.38,0.18) 内 (150,60)
     send_x = 100 + int(SEND_ROI[0] * 1730) + 150
     send_y = 50 + int(SEND_ROI[1] * 997) + 60
     assert (send_x, send_y) in clicks
-    # 4) 粘贴发生了
+    # 3) 粘贴发生了
     assert ctx.actions.pasted == ["早上好！"]
+    # 4) 发送得到确认（输入框已清空）
+    assert ctx.data.get('sent_verified') is True
 
 
 # ─── 真实截图回归（7-28 全屏图） ───
 
 @pytest.mark.skipif(not os.path.exists(FULLSCREEN),
                     reason="缺少 7-28 真实截图 last_screen.png")
-def test_real_screenshot_detects_home():
-    """7-28 全屏截图（裁出窗口区）应识别为 HOME 并给出私信入口锚点。"""
+def test_real_screenshot_detects_message_list():
+    """7-28 全屏截图（裁出窗口区）应识别为 MESSAGE_LIST。
+
+    这张截图是抖音的**消息列表页**（有独立的「搜索」文本 +「消息(99+)」
+    标题 +「舌vlog/体育/旅行…」分组标签）。旧断言写成 HOME 是因为当时
+    的 ROI 裁剪太宽，OCR 把「消息(99+)」读成 '+66' 认不出来 —— 现在
+    校准过的 ROI 能读全，判定也随之变准。
+    """
     from core.ocr import RapidLocalOCR
     from core.page_state import PageDetector
 
@@ -443,10 +465,10 @@ def test_real_screenshot_detects_home():
     det = PageDetector(RapidLocalOCR())
     ctx = RunContext(cap, det, FakeActions(cap))
 
-    out = run(ensure_state(HOME), ctx)
-    assert out.ok, "7-28 截图应判定为 HOME"
+    out = run(ensure_state(MESSAGE_LIST), ctx)
+    assert out.ok, "7-28 截图应判定为 MESSAGE_LIST"
     _state, anchors = out.result
-    assert anchors.get("sixin_entry") is not None
+    assert anchors.get("search_box") is not None
 
     out2 = run(anchor("sixin_entry"), ctx)
     ex, ey = out2.result

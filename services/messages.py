@@ -24,14 +24,14 @@ DEFAULT_PRESETS = [
         "id": "good_morning",
         "name": "早安问候",
         "use_weather_api": False,
-        "template": "早上好 {nickname}！\n新的一天开始了，记得吃早餐、多喝水，元气满满地出门吧 ☀️",
+        "template": "早上好 {nickname}！\n新的一天开始了，记得吃早餐、多喝水，元气满满地出门吧。",
         "variables": ["nickname"],
     },
     {
         "id": "good_night",
         "name": "晚安问候",
         "use_weather_api": False,
-        "template": "晚安 {nickname}！\n今天辛苦啦，好梦相伴，明天又是新开始 🌙",
+        "template": "晚安 {nickname}！\n今天辛苦啦，好梦相伴，明天又是新开始。",
         "variables": ["nickname"],
     },
     {
@@ -45,7 +45,7 @@ DEFAULT_PRESETS = [
         "id": "birthday",
         "name": "生日祝福",
         "use_weather_api": False,
-        "template": "🎂 生日快乐 {nickname}！\n愿你眼里有光、心中有爱，往后每一天都甜甜蜜蜜~",
+        "template": "生日快乐 {nickname}！\n愿你眼里有光、心中有爱，往后每一天都甜甜蜜蜜~",
         "variables": ["nickname"],
     },
     {

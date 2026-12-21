@@ -7,24 +7,42 @@
 
 ## ✨ 核心特性
 
-*   **窗口句柄绑定截图**（不再全屏截图+屏幕百分比区域）
-    *   PrintWindow **后台截图**：抖音被遮挡、放副屏都能正常识别与点击
-    *   BitBlt / mss 全屏裁剪自动降级（探针会如实报告抖音支持哪种）
+*   **窗口句柄绑定 + 实时截图**（不再全屏截图+屏幕百分比区域）
+    *   按 HWND 绑定抖音窗口，坐标全部是窗口相对坐标（换屏/改窗口大小不影响）
+    *   **截图模式按窗口类型自动选**：GPU 合成窗口（Electron/CEF，抖音 PC
+        客户端就是）用整屏截取（screen）；普通窗口优先 PrintWindow 后台截图
+    *   ⚠️ **已知限制**：抖音 PC 客户端是 GPU 合成窗口，Windows 的
+        PrintWindow/BitBlt 拿不到新帧（画面会停在首次渲染那一张）。
+        实测只有整屏截取能拿到实时画面，所以**运行任务时抖音窗口需要保持
+        可见且不被遮挡**（程序会在检测到遮挡时自动把它提到前台）。
     *   DWM 真实边界 + DPI 感知：多屏/缩放不失真
     *   一键把抖音挪到**副屏**，不占主屏幕
 *   **页面状态机流水线**（Maa 风格，先识别后行动）
     *   每一步先 OCR 断言当前页面（首页 / 消息列表 / 聊天中 / 未知）
     *   状态不匹配绝不动手；失败走恢复链（滚回顶部重找 / 退出聊天收尾）
     *   完整执行路径留痕（history），失败可复盘
-*   **原子步骤框架**（`core/steps.py`）——每步都是原子，自由组合
-    *   原子：`snap / detect / ensure_state / anchor / find_text_in_roi / click /
-        click_text / press_key / paste_text / scroll_at / wait ...`
+*   **原子 + 组合器**（`core/steps.py` / `core/atoms.py`）——每步都是原子，自由排列组合
+    *   通用原子（`core/steps.py`）：
+        `snap` · `detect` · `ensure_state` · `anchor` · `find_text_in_roi` ·
+        `click` · `click_text` · `press_key` · `paste_text` · `scroll_at` ·
+        `scroll_list_top` · `wait`
+    *   定位/动作原子（`core/atoms.py`，每个只做一件事）：
+        `find_text` · `find_template` · `find_target` · `click_last` ·
+        `click_at` · `click_target` · `is_state` · `is_not_state` ·
+        `target_exists` · `input_cleared` · `probe_text_visible` ·
+        `paste_at` · `scroll_by` · `scroll_to_top` · `press_key` ·
+        `focus_window` · `escape_back`
     *   组合器：`seq`（顺序）· `any_of`（择一）· `recover`（失败补救）·
         `poll_until`（轮询等待）· `repeat_until`（滚动查找）· `optional`（可跳过）
         ——组合器可无限嵌套，复合步骤在外层与原子无差别
-    *   内建：截图/识别缓存（同一画面不重复 OCR）、动作后自动失效、
-        停止信号贯穿、步数保险丝、步骤账本
-    *   流程即代码：`core/bot.py` 里"给好友发消息"就是一份可读的步骤清单
+    *   流程即代码：`core/bot.py` 里"给好友发消息"就是一份**原子的排列组合**，
+        没有藏在函数内部的 if/else —— 想改流程就重排组合，不用碰原子
+*   **可插拔定位**（`core/locators.py`）——抖音改版不报废流程
+    *   每个目标挂一串识别策略，按序降级：
+        **文字识别 → 图片模板 → 状态锚点 → 比例坐标兜底**
+    *   文字改了就把新词加进候选；图标变了就更新模板图；都不行了还有坐标兜底
+    *   识别方式全部写在 `config.json` 的 `targets` 段，**改版只改配置不改代码**
+    *   模板体检/重截：`python tools/capture_target.py check` / `capture <目标名>`
 *   **桌面 GUI**（DearPyGui）：仪表盘 / 好友 / 消息预设 / 设置 / 监控 / 发送记录
     *   Mini 悬浮窗：任务运行时主窗隐藏，副屏小窗看进度、一键停止
 *   **消息预设库**：天气模板 / 早安 / 晚安 / 自定义文本，一键激活
@@ -42,7 +60,9 @@ douyin_auto_sender/
 │   ├── ocr.py              #   RapidOCR 封装 + 百度OCR + 归一化匹配
 │   ├── window_capture.py   #   HWND 绑定 + 三模式截图 + 副屏安置
 │   ├── page_state.py       #   页面状态检测（先断言后行动）
-│   ├── steps.py            #   原子步骤工具箱 + 组合器（seq/any_of/recover...）
+│   ├── locators.py         #   定位器：文字/模板图/锚点/坐标 + 降级链
+│   ├── steps.py            #   通用原子 + 组合器（seq/any_of/recover...）
+│   ├── atoms.py            #   定位/动作原子（每个只做一件事）
 │   ├── actions.py          #   鼠标键盘动作唯一出口（窗口坐标）
 │   └── bot.py              #   流程组合 + CLI（python -m core.bot）
 ├── services/               # 外围服务
@@ -56,8 +76,9 @@ douyin_auto_sender/
 │   ├── pages/              #   六个页面各一文件
 │   ├── theme.py / widgets.py / fonts.py / mini_window.py
 ├── tools/
-│   └── capture_probe.py    #   零动作探针（验证截图模式+状态识别）
-└── tests/                  # 90 个离线测试（含 7-28 真实截图回归）
+│   ├── capture_probe.py    #   零动作探针（验证截图模式+状态识别）
+│   └── capture_target.py   #   模板图体检 / 重截（改版后用）
+└── tests/                  # 118 个离线测试（含 7-28 真实截图回归）
 ```
 
 ## 🚀 快速开始
@@ -116,10 +137,25 @@ v7 的好友识别 = OCR 匹配列表里的昵称文字，**不再需要截头�
 ## 🧪 测试
 
 ```bash
-pytest -q          # 90 个测试：OCR/配置/调度/动作层/流水线/状态识别（真实截图回归）
+pytest -q          # 118 个测试：OCR/配置/调度/动作层/流水线/状态识别/定位器
 ```
 
 所有测试离线运行（mock 鼠标键盘），含 2026-07-28 真实运行截图的识别回归用例。
+
+## 🔄 应对抖音改版
+
+抖音客户端改版频繁，界面一改，文字识别就可能失效。本项目把"怎么找目标"
+从流程里彻底抽出来，改版时**不用改代码**：
+
+| 抖音改了什么 | 怎么办 |
+|---|---|
+| 按钮文字变了 | 在 `config.json` 的 `targets.<目标>.text` 里加新候选词 |
+| 图标/位置挪了 | `python tools/capture_target.py capture <目标名>` 重新截模板 |
+| 模板也失效了 | 跑 `python tools/capture_target.py check` 体检，逐个更新失效的模板 |
+| 实在认不出来 | 用 `targets.<目标>.point` 的比例坐标兜底（比例坐标不随窗口大小变） |
+
+定位策略按 `文字 → 模板图 → 状态锚点 → 比例坐标` 顺序降级，
+**前一招失效自动用下一招**，流程本身完全不动。
 
 ## 📜 版本史
 

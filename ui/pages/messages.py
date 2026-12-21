@@ -4,7 +4,7 @@ import dearpygui.dearpygui as dpg
 
 from services.messages import MessageManager
 from ui.theme import C_AMBER, C_GREEN, C_TEXT_DIM
-from ui.widgets import TagStore, show_toast
+from ui.widgets import TagStore, show_toast, page_header
 
 
 class MessagesPage:
@@ -16,6 +16,7 @@ class MessagesPage:
         self._current_index = -1
 
     def build(self):
+        page_header("消息预设", "预设可一键激活；天气模板走和风天气 API")
         with dpg.group(horizontal=True):
             # 左：预设库
             with dpg.child_window(width=300, border=True):
