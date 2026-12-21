@@ -174,3 +174,19 @@ class TestSaveSafety:
         cfg_path = tmp_path.joinpath("config.json")
         on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert on_disk["api_key"] == "user-typed-new"
+
+    def test_env_source_reports_variable_name(self, fresh_store, monkeypatch):
+        """env_source 告诉 UI 密钥来自哪个环境变量。"""
+        assert fresh_store.env_source("api_key") == ""
+
+        monkeypatch.setenv("DOUYIN_WEATHER_API_KEY", "env-secret")
+        fresh_store.reload()
+        assert fresh_store.env_source("api_key") == "DOUYIN_WEATHER_API_KEY"
+        assert fresh_store.env_source("ocr_api_key") == ""
+
+    def test_env_source_survives_save(self, fresh_store, monkeypatch):
+        """保存配置后环境变量来源标记仍在（UI 刷新时不丢提示）。"""
+        monkeypatch.setenv("DOUYIN_WEATHER_API_KEY", "env-secret")
+        fresh_store.save({"api_key": "disk-key"})
+        fresh_store.save({"scroll_amount": -3})
+        assert fresh_store.env_source("api_key") == "DOUYIN_WEATHER_API_KEY"

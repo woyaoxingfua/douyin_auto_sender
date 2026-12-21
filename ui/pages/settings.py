@@ -34,6 +34,12 @@ class SettingsPage:
                                              default_value=cfg.get('api_key', '')))
             dpg.add_button(label="测试连接", width=120, height=28,
                            callback=self._test_qweather)
+            dpg.add_button(label="保存", width=90, height=28,
+                           callback=self._save_api)
+            env_name = config_store.env_source('api_key')
+            if env_name:
+                dpg.add_text(f"密钥来自环境变量 {env_name}（不落盘）",
+                             color=C_TEXT_DIM)
 
         dpg.add_spacer(height=12)
         with dpg.child_window(width=680, height=216, border=True):
@@ -191,10 +197,35 @@ class SettingsPage:
 
     # ─── 回调 ───
 
+    def _save_api(self, sender=None, app_data=None):
+        """保存 API Host / Key。
+
+        环境变量已提供密钥时，这里输入的值会被 save() 的保护逻辑还原
+        —— 明文密钥不落盘。提示用户改环境变量而不是改这里。
+        """
+        host = dpg.get_value(self.tags.get('api_host')).strip()
+        key = dpg.get_value(self.tags.get('api_key')).strip()
+        cfg = config_store.get()
+        cfg['api_host'] = host
+        env_name = config_store.env_source('api_key')
+        if env_name:
+            # 环境变量是密钥的唯一来源：这里输的明文不落盘（运行时也用不上，
+            # 环境变量优先级更高）。要换密钥请改环境变量。
+            config_store.save(cfg)
+            show_toast(f"Host 已保存；密钥由环境变量 {env_name} 提供，不落盘")
+        else:
+            if key:
+                cfg['api_key'] = key
+            config_store.save(cfg)
+            show_toast("API 配置已保存")
+
     def _test_qweather(self, sender=None, app_data=None):
         import requests
         host = dpg.get_value(self.tags.get('api_host')).strip()
         key = dpg.get_value(self.tags.get('api_key')).strip()
+        if not key:
+            # 输入框为空但环境变量里配了密钥：用运行时的那个
+            key = config_store.get_api_key()
         if not host or not key:
             show_toast("请先填 Host 和 Key")
             return

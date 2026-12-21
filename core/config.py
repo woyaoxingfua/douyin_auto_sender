@@ -272,6 +272,8 @@ class ConfigStore:
         self._disk_config: Dict = {}
         # 被环境变量覆盖的键 -> 环境变量值
         self._env_applied: Dict = {}
+        # 被环境变量覆盖的键 -> 环境变量名（UI 用来提示密钥来源）
+        self._env_source: Dict = {}
 
     def _load_from_disk(self):
         cfg_path = project_path("config.json")
@@ -297,11 +299,21 @@ class ConfigStore:
             "BAIDU_OCR_SECRET_KEY": "ocr_secret_key",
         }
         self._env_applied = {}
+        self._env_source = {}
         for env_key, cfg_key in env_mapping.items():
             env_value = os.environ.get(env_key)
             if env_value:
                 self._config[cfg_key] = env_value.strip()
                 self._env_applied[cfg_key] = env_value.strip()
+                self._env_source[cfg_key] = env_key
+
+    def env_source(self, key: str) -> str:
+        """返回该键当前生效的环境变量名；没被环境变量覆盖则返回空串。
+
+        UI 用它提示"密钥来自环境变量 DOUYIN_WEATHER_API_KEY"，
+        避免用户以为输入框为空 = 密钥没配好。
+        """
+        return self._env_source.get(key, "")
 
     def load(self):
         if self._loaded:
